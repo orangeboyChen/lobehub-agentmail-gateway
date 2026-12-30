@@ -93,16 +93,16 @@ func TestRecipientNormalization(t *testing.T) {
 
 func TestLocalPartBoundaries(t *testing.T) {
 	h := harness{fixture(t), NewWithT(t)}
-	for i, tc := range []struct {
-		name   string
-		status int
-	}{
-		{"ada.", 200}, {".ada", 422}, {"a..b", 422}, {strings.Repeat("x", 58), 200}, {strings.Repeat("x", 59), 422},
-	} {
-		body, _ := json.Marshal(object{"username": tc.name, "clientId": id("cli_"), "ownerId": "user"})
-		res := h.call("POST", "/v1/inboxes", string(body), tc.status)
-		if i == 0 {
-			h.Expect(res).To(ContainSubstring("ada.-agent@example.org"))
+	for _, suffix := range []string{"", "-agent", "_bot"} {
+		h.suffix = suffix
+		limit := 64 - len(suffix)
+		for _, name := range []string{".ada", "a..b", strings.Repeat("x", limit+1), "ada.", strings.Repeat("x", limit)} {
+			body, _ := json.Marshal(object{"username": name, "clientId": id("cli_"), "ownerId": "user"})
+			if len(name) == limit || name == "ada." && suffix != "" {
+				h.Expect(h.call("POST", "/v1/inboxes", string(body), 200)).To(ContainSubstring(name + suffix + "@example.org"))
+			} else {
+				h.call("POST", "/v1/inboxes", string(body), 422)
+			}
 		}
 	}
 }
