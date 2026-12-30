@@ -31,9 +31,10 @@ a rejected or indeterminate outbound request. Send UTF-8 JSON unless specified.
 ```
 
 Require clientId and ownerId. The other fields are optional. A missing username
-uses the first 12 hex digits of SHA-256(clientId). The normalized prefix accepts
-ASCII letters, digits, hyphens, underscores and internal dots. The local part
-including the suffix may contain at most 64 bytes. The domain and suffix are
+uses the first 12 hex digits of SHA-256(clientId). The gateway lowercases the prefix and appends the configured suffix.
+The combined local part allows ASCII letters, digits, hyphens, underscores and
+internal dots, with no consecutive dots and a maximum of 64 bytes. A prefix
+ending in a dot is valid when the suffix makes it an internal dot. The domain and suffix are
 set at deployment time. Retries with the same active clientId, address and
 owner return the original inbox. Other active claims return 409.
 
@@ -65,7 +66,9 @@ isolated. No routing rule is changed.
 | POST | /v1/messages/{id}/reply | Resolve the original inbox and recipient on the server |
 
 A send request takes `{"to":["person@example.net"],"subject":"Hello","text":"Hi","html":"<p>Hi</p>"}`.
-Supply one bare recipient and at least one body. A reply takes
+Supply one recipient and at least one body. Surrounding spaces and a display
+name are accepted. The gateway sends the normalized mailbox address, retaining
+required local-part quotes. Multiple recipients and line breaks are rejected. A reply takes
 `{"text":"Thanks","html":"<p>Thanks</p>"}`. The first Reply-To takes precedence over
 From for inbound messages. Replying to an outbound message keeps its recipient.
 The gateway adds Re: when needed and derives In-Reply-To and References from the parent.
@@ -108,8 +111,16 @@ within 24 hours also returns 204 without a second event. The Worker rejects
 404, 413 and 422 permanently. It propagates transient failures to Email Routing.
 Use HTTPS and avoid logging envelope query parameters.
 
+A malformed top-level header can still cause 422. A failed MIME part sets
+`error` to `partial_mime` and preserves readable parts and the source. Only decoded
+attachments receive indices. If the body is unreliable, the gateway sets
+`suppressWake` and prepends `X-Auto-Response-Suppress: All` to the default
+`/raw` response for LobeHub's loop guard. Use `/raw?original=1` for the exact
+bytes. A broken attachment alone leaves a readable body eligible for normal wake rules.
+
 ## Callback to LobeHub
 
+Use HTTPS for LobeHub or HTTP on a trusted internal network.
 The gateway sends a signed JSON POST to the LobeHub server after storing inbound mail.
 For `LOBEHUB_URL=https://app.example.org`, the destination is
 `https://app.example.org/api/agent/accounts/webhooks/agent-mail`.
@@ -129,9 +140,13 @@ the exact request body with WEBHOOK_SECRET. Keep clocks within five minutes.
 
 Normally data.message contains the summary fields through snippet in the example
 detail. The compact form above is used for oversized summaries. LobeHub fetches
-the detail and raw source after verification. A 2xx acknowledges delivery even
-if wake rules suppress the agent. Other responses and transport errors trigger
+the detail and raw source after verification. A 2xx response must carry the LobeHub JSON acknowledgement.
+`{"outcome":"delivered","success":true}` completes delivery even if wake rules
+suppress the agent. `{"outcome":"ignored","success":false}` retains the receipt
+with the ignored flag set and stops retries. LobeHub may report a duplicate this way.
+Unknown 2xx responses, other HTTP statuses and transport failures trigger
 persistent exponential retries from 2 to 1024 seconds. Each retry reuses the
 event ID with a fresh signature. Pending events for released inboxes are discarded.
-The gateway retries failed notifications after restart. It cannot guarantee exactly
+A single dispatcher drains due events in order and polls again after one second
+when idle. The gateway retries failed notifications after restart. It cannot guarantee exactly
 one agent run across network or application failures.

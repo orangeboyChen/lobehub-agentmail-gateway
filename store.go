@@ -42,6 +42,7 @@ type Message struct {
 type Delivery struct {
 	ID        string `gorm:"primaryKey"`
 	MessageID string `gorm:"uniqueIndex"`
+	Ignored   bool
 	Attempts  int
 	Next      time.Time `gorm:"index"`
 	CreatedAt time.Time
@@ -76,11 +77,12 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = hash([]byte(in.ClientID))[:12]
 	}
-	if len(name+g.suffix) > 64 || !localPart.MatchString(name) || strings.Contains(name, "..") || strings.HasSuffix(name, ".") {
+	local := name + g.suffix
+	if len(local) > 64 || !localPart.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
 		fail(w, 422, "invalid_username")
 		return
 	}
-	address := name + g.suffix + "@" + g.domain
+	address := local + "@" + g.domain
 	client := in.ClientID
 	box := Inbox{ID: id("inb_"), ClientID: client, Owner: in.OwnerID, Address: address, EndUserID: in.EndUserID, DisplayName: in.DisplayName, ActiveAddress: &address, ActiveClient: &client}
 	conflict := errors.New("address reserved")
@@ -182,6 +184,13 @@ func (g *gateway) read(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "message/rfc822")
+		// LobeHub reads this representation to decide whether to wake the agent.
+		if r.URL.Query().Get("original") != "1" {
+			var status struct{ SuppressWake bool }
+			if json.Unmarshal(msg.Detail, &status) == nil && status.SuppressWake {
+				w.Write([]byte("X-Auto-Response-Suppress: All\r\n"))
+			}
+		}
 		w.Write(msg.Raw)
 	case r.PathValue("index") != "":
 		i, err := strconv.Atoi(r.PathValue("index"))

@@ -27,7 +27,7 @@ type config struct {
 
 var (
 	domainLabel    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	suffixPattern  = regexp.MustCompile(`^[a-z0-9_-]{1,48}$`)
+	suffixPattern  = regexp.MustCompile(`^[a-z0-9_-]+$`)
 	accountPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 )
 
@@ -54,8 +54,8 @@ func settings(get func(string) string) (config, error) {
 		return c, err
 	}
 	site, err := url.Parse(get("LOBEHUB_URL"))
-	if err != nil || site.Scheme != "https" || site.Hostname() == "" || site.User != nil || site.RawQuery != "" || site.Fragment != "" {
-		return c, errors.New("invalid LOBEHUB_URL: expected an HTTPS site URL")
+	if err != nil || (site.Scheme != "https" && site.Scheme != "http") || site.Hostname() == "" || site.User != nil || site.RawQuery != "" || site.Fragment != "" {
+		return c, errors.New("invalid LOBEHUB_URL: expected an HTTP or HTTPS site URL")
 	}
 	c.callback = site.JoinPath("api/agent/accounts/webhooks/agent-mail").String()
 	validDomain := strings.Contains(c.domain, ".") && len(c.domain) <= 253
@@ -66,7 +66,7 @@ func settings(get func(string) string) (config, error) {
 		}
 	}
 	keys := map[string]bool{c.key: true, c.workerKey: true, c.secret: true, c.token: true}
-	if !validDomain || !suffixPattern.MatchString(c.suffix) || !accountPattern.MatchString(c.account) || keys[""] || len(keys) != 4 {
+	if !validDomain || len(c.suffix) >= 64 || !suffixPattern.MatchString(c.suffix) || !accountPattern.MatchString(c.account) || keys[""] || len(keys) != 4 {
 		return c, errors.New("invalid mail configuration: check domain, suffix, account and distinct secrets")
 	}
 	return c, nil
@@ -164,7 +164,7 @@ func run(ctx context.Context, c config) error {
 			defer stop()
 			return srv.Shutdown(shutdown)
 		case <-ticker.C:
-			g.deliver(ctx)
+			g.drain(ctx)
 		}
 	}
 }

@@ -167,7 +167,7 @@ func testInbound(t *testing.T, gw *gateway) {
 		if len(events) == 1 {
 			status = http.StatusServiceUnavailable
 		}
-		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"outcome":"delivered","success":true}`))}, nil
 	})
 	h.deliver(t.Context())
 	var job Delivery
@@ -303,6 +303,21 @@ func TestGatewayURLs(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(c.callback).To(Equal("https://app.example.org/base/api/agent/accounts/webhooks/agent-mail"))
 	g.Expect(c.database.Name()).To(Equal("postgres"))
+	env["LOBEHUB_URL"] = "http://lobehub:3210"
+	env["MAIL_SUFFIX"] = strings.Repeat("a", 49)
+	c, err = load()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(c.callback).To(Equal("http://lobehub:3210/api/agent/accounts/webhooks/agent-mail"))
+	for _, bad := range []string{"ftp://example.org", "http://user@example.org", "http://example.org/#bad"} {
+		env["LOBEHUB_URL"] = bad
+		_, err = load()
+		g.Expect(err).To(HaveOccurred())
+	}
+	env["LOBEHUB_URL"] = "https://app.example.org"
+	env["MAIL_SUFFIX"] = strings.Repeat("a", 64)
+	_, err = load()
+	g.Expect(err).To(HaveOccurred())
+	delete(env, "MAIL_SUFFIX")
 	env["DATABASE_URL"] = "sqlite://"
 	_, err = load()
 	g.Expect(err).To(HaveOccurred())

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emersion/go-message"
 	_ "github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 	"golang.org/x/net/html"
@@ -63,10 +64,14 @@ func plain(s string) string {
 }
 
 func parseMail(raw []byte) (object, []part, error) {
-	reader, err := mail.CreateReader(bytes.NewReader(raw))
-	if err != nil {
+	entity, err := message.Read(bytes.NewReader(raw))
+	if entity == nil {
 		return nil, nil, err
 	}
+	partial := err != nil
+	unreliableBody := partial
+	reader := mail.NewReader(entity)
+	defer reader.Close()
 	h := reader.Header
 	subject, _ := h.Subject()
 	mid := h.Get("Message-ID")
@@ -87,15 +92,29 @@ func parseMail(raw []byte) (object, []part, error) {
 			break
 		}
 		if err != nil {
-			return nil, nil, err
+			partial = true
+			if p == nil {
+				unreliableBody = true
+				break
+			}
+			if _, inline := p.Header.(*mail.InlineHeader); inline {
+				unreliableBody = true
+			}
+			// A part with an unknown charset can still be read. Never
+			// treat unrecognized transfer encoding as decoded content.
+			if !message.IsUnknownCharset(err) {
+				continue
+			}
 		}
+		_, inline := p.Header.(*mail.InlineHeader)
 		data, err := io.ReadAll(p.Body)
 		if err != nil {
-			return nil, nil, err
+			partial = true
+			unreliableBody = unreliableBody || inline
+			continue
 		}
 		header := mail.HeaderFromMap(map[string][]string{"Content-Type": {p.Header.Get("Content-Type")}, "Content-Disposition": {p.Header.Get("Content-Disposition")}})
 		typ, _, _ := header.ContentType()
-		_, inline := p.Header.(*mail.InlineHeader)
 		switch {
 		case inline && typ == "text/plain":
 			text += string(data)
@@ -110,7 +129,12 @@ func parseMail(raw []byte) (object, []part, error) {
 	if text == "" {
 		text = plain(body)
 	}
-	return object{"from": sender, "to": addresses(h, "To"), "cc": addresses(h, "Cc"), "bcc": []address{}, "replyTo": addresses(h, "Reply-To"), "subject": subject, "text": text, "html": body, "messageId": mid, "references": refs, "inReplyTo": h.Get("In-Reply-To"), "attachments": meta, "size": len(raw)}, parts, nil
+	fields := object{"from": sender, "to": addresses(h, "To"), "cc": addresses(h, "Cc"), "bcc": []address{}, "replyTo": addresses(h, "Reply-To"), "subject": subject, "text": text, "html": body, "messageId": mid, "references": refs, "inReplyTo": h.Get("In-Reply-To"), "attachments": meta, "size": len(raw)}
+	if partial {
+		fields["error"] = "partial_mime"
+		fields["suppressWake"] = unreliableBody || strings.TrimSpace(text) == ""
+	}
+	return fields, parts, nil
 }
 
 func detail(box Inbox, fields object, from, to string) Message {
@@ -121,7 +145,9 @@ func detail(box Inbox, fields object, from, to string) Message {
 	fields["envelope"] = object{"from": from, "to": to}
 	fields["read"] = false
 	fields["snippet"] = nil
-	fields["error"] = nil
+	if _, ok := fields["error"]; !ok {
+		fields["error"] = nil
+	}
 	fields["codes"] = []string{}
 	fields["links"] = []string{}
 	msg.Detail, _ = json.Marshal(fields)
@@ -204,42 +230,87 @@ func signature(secret string, t int64, body []byte) string {
 	return fmt.Sprintf("t=%d,v1=%x", t, mac.Sum(nil))
 }
 
-// A single dispatcher owns this SQLite file. A crash leaves the event due.
-func (g *gateway) deliver(ctx context.Context) {
+// Drain a burst without waiting between messages. A failed queue update
+// yields to the next poll instead of spinning on the same row.
+func (g *gateway) drain(ctx context.Context) {
+	for ctx.Err() == nil && g.deliver(ctx) {
+	}
+}
+
+func (g *gateway) deliver(ctx context.Context) bool {
 	var job Delivery
-	if err := g.db.Where(clause.Lte{Column: "next", Value: time.Now()}).Order("next").Take(&job).Error; err != nil {
-		return
+	err := g.db.Where(clause.Lte{Column: "next", Value: time.Now()}).
+		Where(clause.Or(clause.Eq{Column: "ignored", Value: false}, clause.Eq{Column: "ignored", Value: nil})).
+		Order("next").Take(&job).Error
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Printf("cannot read pending deliveries")
+		}
+		return false
 	}
 	var msg Message
 	if g.db.Select("ID", "InboxID", "Detail").Take(&msg, Message{ID: job.MessageID}).Error != nil {
-		return
+		return g.retry(&job)
 	}
 	box, err := active(g.db, msg.InboxID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		g.db.Delete(&job)
-		return
+		return g.db.Delete(&job).Error == nil
 	}
 	if err != nil {
-		return
+		return g.retry(&job)
 	}
 	body := eventBody(job, box, msg)
-	req, _ := http.NewRequestWithContext(ctx, "POST", g.callback, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.callback, bytes.NewReader(body))
+	if err != nil {
+		return g.retry(&job)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-AgentMail-Signature", signature(g.secret, time.Now().Unix(), body))
 	resp, err := g.client.Do(req)
-	if err == nil {
-		resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			g.db.Delete(&job)
-			return
-		}
+	if err != nil {
+		return g.retry(&job)
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		switch acknowledgement(resp.Body) {
+		case "delivered":
+			return g.db.Delete(&job).Error == nil
+		case "ignored":
+			// LobeHub also uses ignored for a duplicate. Keep the receipt
+			// without repeatedly trying to wake the same account.
+			log.Printf("webhook %s ignored by LobeHub", job.ID)
+			return g.db.Model(&job).Update("Ignored", true).Error == nil
+		}
+		log.Printf("webhook %s received an unrecognized acknowledgement (HTTP %d)", job.ID, resp.StatusCode)
+	}
+	return g.retry(&job)
+}
+
+func acknowledgement(body io.Reader) string {
+	var ack struct {
+		Outcome string
+		Success *bool
+	}
+	const maxAck = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(body, maxAck+1))
+	if err != nil || len(data) > maxAck || json.Unmarshal(data, &ack) != nil || ack.Success == nil {
+		return ""
+	}
+	if (ack.Outcome == "delivered" && *ack.Success) || (ack.Outcome == "ignored" && !*ack.Success) {
+		return ack.Outcome
+	}
+	return ""
+}
+
+func (g *gateway) retry(job *Delivery) bool {
 	job.Attempts++
 	job.Next = time.Now().Add(time.Second << min(job.Attempts, 10))
 	if job.Attempts == 20 {
 		log.Printf("webhook %s still pending after 20 attempts", job.ID)
 	}
-	if err := g.db.Save(&job).Error; err != nil {
+	if err := g.db.Save(job).Error; err != nil {
 		log.Printf("unable to schedule retry for %s", job.ID)
+		return false
 	}
+	return true
 }

@@ -35,7 +35,7 @@ signs inbound events for LobeHub. It only needs permission to send email through
 | API_KEY | Deployment-wide LobeHub API bearer secret |
 | WORKER_KEY | Inbound-only Worker bearer secret |
 | WEBHOOK_SECRET | Shared callback signing secret |
-| LOBEHUB_URL | LobeHub HTTPS site URL, e.g. `https://lobehub.example.org` |
+| LOBEHUB_URL | LobeHub base URL (HTTPS recommended, HTTP supported on trusted networks), e.g. `https://lobehub.example.org` |
 | CF_ACCOUNT_ID, CF_API_TOKEN | Cloudflare account ID and sending token |
 | DATABASE_URL | SQLite file URL or PostgreSQL connection URL. Defaults to `sqlite://mail.db`. |
 | LISTEN_ADDR | Default `:8080` |
@@ -69,8 +69,9 @@ mail or pending events. Back up your database before switching.
 Run one gateway process per database. Both backends store raw MIME, attachment bytes inside
 that MIME, message details and pending events. Protect the database and its backups as
 private mail. Releasing an inbox stops routing but retains the data. Plan disk space
-and retention separately. The gateway buffers messages in memory and dispatches one
-pending event per second at most. Run it behind a proxy that limits concurrent uploads,
+and retention separately. The gateway buffers messages in memory and polls once per
+second while idle. It dispatches due events sequentially without pausing between them.
+Run it behind a proxy that limits concurrent uploads,
 preserves raw bytes and supports the 25 MiB inbound limit. See [API and failure semantics](docs/api.md).
 
 ## Development and release

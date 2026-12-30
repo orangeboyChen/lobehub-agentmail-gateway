@@ -127,11 +127,19 @@ func (g *gateway) send(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, "invalid_message")
 		return
 	}
-	recipient, err := mail.ParseAddress(p.To[0])
-	if err != nil || recipient.Address != p.To[0] {
+	if strings.ContainsAny(p.To[0], "\r\n") {
 		fail(w, 422, "invalid_recipient")
 		return
 	}
+	recipient, err := mail.ParseAddress(strings.TrimSpace(p.To[0]))
+	if err != nil {
+		fail(w, 422, "invalid_recipient")
+		return
+	}
+	// ParseAddress unquotes the local part. Serialize it again so quoted
+	// spaces and special characters survive normalization and later replies.
+	recipient.Name = ""
+	p.To[0] = strings.TrimSuffix(strings.TrimPrefix(recipient.String(), "<"), ">")
 	p.From = box.Address
 	msg := detail(box, object{"direction": "outbound", "from": address{Address: p.From}, "to": []address{{Address: p.To[0]}}, "subject": p.Subject, "html": p.HTML, "text": p.Text, "references": refs, "inReplyTo": p.Headers["In-Reply-To"], "status": "pending", "attachments": []part{}, "replyTo": []address{}, "cc": []address{}, "bcc": []address{}, "size": len(p.Text) + len(p.HTML)}, p.From, p.To[0])
 	if missing(w, g.db.Create(&msg).Error) {
