@@ -1,0 +1,46 @@
+name: Native container images
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+jobs:
+  image:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and smoke test on native hardware
+        run: |
+          docker build -t gateway:local .
+          docker run -d --name gateway -p 127.0.0.1:8080:8080 \
+            -e MAIL_DOMAIN=example.org -e API_KEY=fixture -e WORKER_KEY=worker \
+            -e LOBEHUB_URL=https://example.org -e WEBHOOK_SECRET=secret \
+            -e CF_ACCOUNT_ID=fixture -e CF_API_TOKEN=send-fixture gateway:local
+          trap 'docker logs gateway; docker rm -f gateway' EXIT
+          curl -fsS --retry 15 --retry-delay 1 --retry-all-errors --max-time 5 http://127.0.0.1:8080/healthz
+          curl -fsS -H 'Authorization: Bearer fixture' -d '{"clientId":"smoke","username":"ci","ownerId":"u"}' \
+            http://127.0.0.1:8080/v1/inboxes | jq -e '.address=="ci-agent@example.org"'
+      - name: Publish tested image by digest
+        if: inputs.publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag gateway:local "$image:$GITHUB_SHA-${{ matrix.arch }}"
+          docker push "$image:$GITHUB_SHA-${{ matrix.arch }}"
+          docker inspect --format='{{index .RepoDigests 0}}' "$image:$GITHUB_SHA-${{ matrix.arch }}" > digest-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v6
+        if: inputs.publish
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest-*
+          retention-days: 1
+          overwrite: true
