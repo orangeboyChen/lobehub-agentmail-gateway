@@ -21,7 +21,7 @@ import (
 
 func fixture(t *testing.T) *gateway {
 	t.Helper()
-	cfg := map[string]string{"MAIL_DOMAIN": "Example.org", "API_KEY": "api", "WORKER_KEY": "worker", "WEBHOOK_SECRET": "secret", "WEBHOOK_URL": "https://app.example.org/api/agent/accounts/webhooks/agent-mail", "CF_ACCOUNT_ID": "abc", "CF_API_TOKEN": "fake", "DB_PATH": filepath.Join(t.TempDir(), "test.db")}
+	cfg := map[string]string{"MAIL_DOMAIN": "Example.org", "API_KEY": "api", "WORKER_KEY": "worker", "WEBHOOK_SECRET": "secret", "LOBEHUB_URL": "https://app.example.org", "CF_ACCOUNT_ID": "abc", "CF_API_TOKEN": "fake", "DATABASE_URL": "sqlite://" + filepath.Join(t.TempDir(), "test.db")}
 	c, err := settings(func(k string) string { return cfg[k] })
 	g := NewWithT(t)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -104,7 +104,9 @@ func TestPostgres(t *testing.T) {
 	}
 	g := NewWithT(t)
 	c := fixture(t).config
-	c.databaseURL = dsn
+	driver, err := databaseDriver(dsn)
+	g.Expect(err).NotTo(HaveOccurred())
+	c.database = driver
 	gw, err := open(c)
 	g.Expect(err).NotTo(HaveOccurred())
 	pool, _ := gw.db.DB()
@@ -149,7 +151,7 @@ func testInbound(t *testing.T, gw *gateway) {
 	transport.EXPECT().RoundTrip(gomock.Any()).Times(2).DoAndReturn(func(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
 		h.Expect(r.Method).To(Equal(http.MethodPost))
-		h.Expect(r.URL.String()).To(Equal(h.callback))
+		h.Expect(r.URL.String()).To(Equal("https://app.example.org/api/agent/accounts/webhooks/agent-mail"))
 		h.Expect(r.Header.Get("Content-Type")).To(Equal("application/json"))
 		body, err := io.ReadAll(r.Body)
 		h.Expect(err).NotTo(HaveOccurred())
@@ -246,14 +248,16 @@ func TestServer(t *testing.T) {
 	_, err := settings(func(string) string { return "" })
 	g.Expect(err).To(HaveOccurred())
 	c := fixture(t).config
-	c.path = ":memory:"
+	c.database, err = databaseDriver("sqlite://:memory:")
+	g.Expect(err).NotTo(HaveOccurred())
 	c.listen = "127.0.0.1:0"
 	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
 	defer cancel()
 	g.Expect(run(ctx, c)).To(Succeed())
 	c.listen = "invalid"
 	g.Expect(run(t.Context(), c)).To(HaveOccurred())
-	c.path = t.TempDir()
+	c.database, err = databaseDriver("sqlite://" + t.TempDir())
+	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(run(t.Context(), c)).To(HaveOccurred())
 }
 
@@ -298,16 +302,17 @@ func TestGatewayURLs(t *testing.T) {
 	c, err := load()
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(c.callback).To(Equal("https://app.example.org/base/api/agent/accounts/webhooks/agent-mail"))
-	g.Expect(c.databaseURL).To(Equal(env["DATABASE_URL"]))
-	env["WEBHOOK_URL"] = "https://custom.example.org/hook"
-	c, err = load()
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(c.callback).To(Equal(env["WEBHOOK_URL"]))
+	g.Expect(c.database.Name()).To(Equal("postgres"))
+	env["DATABASE_URL"] = "sqlite://"
+	_, err = load()
+	g.Expect(err).To(HaveOccurred())
 	env["DATABASE_URL"] = "https://db/mail"
 	_, err = load()
 	g.Expect(err).To(HaveOccurred())
 	delete(env, "DATABASE_URL")
-	delete(env, "WEBHOOK_URL")
+	c, err = load()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(c.database.Name()).To(Equal("sqlite"))
 	env["LOBEHUB_URL"] = "https://example.org/?bad"
 	_, err = load()
 	g.Expect(err).To(HaveOccurred())

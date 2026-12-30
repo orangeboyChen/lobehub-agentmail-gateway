@@ -23,10 +23,7 @@ signs inbound events for LobeHub. It only needs permission to send email through
    `docker run --env-file .env -v mail-data:/data -p 127.0.0.1:8080:8080 gateway`.
    Alternatively use `go build -o gateway .` with Go 1.26.2+ and run `./gateway` with
    the environment already exported.
-4. Deploy [worker/index.mjs](worker/index.mjs) as an Email Worker. Set its
-   `GATEWAY_URL` to the gateway HTTPS origin and its secret `WORKER_KEY` to the matching
-   value. Configure one apex catch-all rule pointing at this Worker. Unknown addresses
-   receive a permanent rejection, including unrelated addresses matched by this rule.
+4. Follow the [Email Worker setup](worker/README.md) to route incoming mail.
 5. Configure the LobeHub server for shared webhook signing as described below, restart
    it and provision a fresh mailbox. The native UI in v2.3.13-canary.7 has a fixed
    domain hint. Enter only the prefix and use the actual address returned by the gateway.
@@ -39,32 +36,30 @@ signs inbound events for LobeHub. It only needs permission to send email through
 | WORKER_KEY | Inbound-only Worker bearer secret |
 | WEBHOOK_SECRET | Shared callback signing secret |
 | LOBEHUB_URL | LobeHub HTTPS site URL, e.g. `https://lobehub.example.org` |
-| WEBHOOK_URL | Optional full callback URL. Overrides LOBEHUB_URL. |
 | CF_ACCOUNT_ID, CF_API_TOKEN | Cloudflare account ID and sending token |
-| DATABASE_URL | PostgreSQL connection URL. Takes precedence over DB_PATH. |
-| DB_PATH | SQLite file when DATABASE_URL is empty. Defaults to `mail.db` in the working directory. |
+| DATABASE_URL | SQLite file URL or PostgreSQL connection URL. Defaults to `sqlite://mail.db`. |
 | LISTEN_ADDR | Default `:8080` |
 
 ### Which URL goes where?
 
-- **Worker → gateway**: the Worker posts raw mail to `GATEWAY_URL/incoming`.
+- **Worker → gateway**: the Worker posts raw mail to the gateway’s `/incoming` endpoint.
 - **Gateway → LobeHub**: after storing the message, the gateway posts a signed event to
-  `LOBEHUB_URL/api/agent/accounts/webhooks/agent-mail`. Set `WEBHOOK_URL` only if
-  you need a different full endpoint. The event lets LobeHub fetch the message
+  `LOBEHUB_URL/api/agent/accounts/webhooks/agent-mail`. The event lets LobeHub fetch the message
   and apply its agent wake rules.
 - **LobeHub → gateway**: the native provider uses `AGENT_MAIL_API_BASE_URL` for mailbox
   management, reading, sending and replying.
 
 Set `AGENT_MAIL_API_BASE_URL` to the gateway origin **without** `/v1`.
 Set `AGENT_MAIL_API_KEY` and `AGENT_MAIL_WEBHOOK_SECRET` to the matching gateway
-values. Leave LobeHub's `AGENT_MAIL_WEBHOOK_URL` unset. The gateway owns the callback
-target. Existing third-party inbox IDs and per-account secrets are not migrated.
+values. Use shared signing for new mailboxes.
+Existing third-party inbox IDs and per-account secrets are not migrated.
 
 ## Operating model
 
 ### Storage
 
-Keep `DATABASE_URL` empty for SQLite. For PostgreSQL, create a dedicated database
+Use `DATABASE_URL=sqlite://mail.db` for a relative path or
+`DATABASE_URL=sqlite:///data/mail.db` for an absolute path. For PostgreSQL, create a dedicated database
 and give the gateway role permission to create and migrate tables in its schema.
 Use a URL such as `postgresql://gateway:password@db:5432/agentmail?sslmode=verify-full`
 with a trusted database certificate. URL-encode special characters in credentials.
