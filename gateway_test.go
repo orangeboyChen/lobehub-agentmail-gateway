@@ -56,6 +56,16 @@ func (h harness) box() Inbox {
 	h.Expect(json.Unmarshal([]byte(h.call("POST", "/v1/inboxes", createBody, 200)), &b)).To(Succeed())
 	return b
 }
+func TestReopenedAddressConflict(t *testing.T) {
+	h := harness{fixture(t), NewWithT(t)}
+	first := h.box()
+	h.call("DELETE", "/v1/inboxes/"+first.ID, "", 204)
+	reopened := h.box()
+	otherClient := strings.Replace(createBody, "agent-ada", "another-client", 1)
+	h.Expect(h.call("POST", "/v1/inboxes", otherClient, 409)).To(ContainSubstring("identifier_taken"))
+	h.Expect(h.box().ID).To(Equal(reopened.ID))
+}
+
 func TestLifecycle(t *testing.T) {
 	h := harness{fixture(t), NewWithT(t)}
 	w := httptest.NewRecorder()

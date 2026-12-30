@@ -94,9 +94,17 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		// A released address can have several historical rows. Only the
+		// active address index identifies the current mailbox.
+		if _, err := active(tx, address); err == nil {
+			return conflict
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
 		var held Inbox
 		err = tx.Where(&Inbox{Address: address}).Take(&held).Error
-		if err == nil && (held.Owner != in.OwnerID || held.ActiveAddress != nil) {
+		if err == nil && held.Owner != in.OwnerID {
 			return conflict
 		}
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
