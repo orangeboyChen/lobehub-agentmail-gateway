@@ -12,9 +12,13 @@ import (
 )
 
 //go:generate mockgen -source=outgoing.go -destination=sender_mock_test.go -package=main
+
+// Sender submits outbound mail and returns the provider message ID and status.
 type Sender interface {
 	Send(context.Context, Payload) (string, string, error)
 }
+
+// Payload holds the Email Sending request for one message.
 type Payload struct {
 	From    string            `json:"from"`
 	To      []string          `json:"to"`

@@ -80,7 +80,8 @@ preserves raw bytes and supports the 25 MiB inbound limit. See [API and failure 
 
 ## Development and release
 
-Run `go mod tidy -diff`, `go vet ./...`, `go test -race -coverpkg=./... -covermode=atomic -coverprofile=coverage.out ./...`,
+Run `go run golang.org/x/lint/golint@v0.0.0-20241112194109-818c5a804067 -set_exit_status ./...`,
+`go mod tidy -diff`, `go vet ./...`, `go test -race -coverpkg=./... -covermode=atomic -coverprofile=coverage.out ./...`,
 `node --test worker/index.test.mjs` and `python3 -B -m unittest discover -s scripts`.
 To run the PostgreSQL integration test, point `TEST_POSTGRES_URL` at a fresh,
 empty, disposable PostgreSQL database and run `go test -race -count=1 -run TestPostgres .`.
@@ -90,7 +91,7 @@ GoMock checks outbound requests and webhook retries. Gomega checks the HTTP cont
 database state on SQLite and PostgreSQL. Regenerate the GoMock test doubles with `go install go.uber.org/mock/mockgen@v0.6.0`
 and `go generate ./...`. Tests use local servers, temporary databases and synthetic messages.
 
-CI checks formatting, module consistency, vet, tests, race detection, statement coverage
+CI checks formatting, module consistency, golint, vet, tests, race detection, statement coverage
 above 90%, and native Linux amd64 and arm64 image smoke tests. After merging, run
 **Release** manually from the main branch. Choose patch, minor or major, or supply a
 newer stable tag such as `v1.0.0`. The workflow checks the source, publishes both
