@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"gorm.io/gorm/clause"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +16,7 @@ import (
 
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
+	"gorm.io/gorm/clause"
 )
 
 func fixture(t *testing.T) *gateway {
@@ -93,7 +94,37 @@ const raw = "From: Bob <bob@example.net>\r\nReply-To: answer@example.net\r\nSubj
 const incoming = "/incoming?from=bob%40example.net&to=Ada-agent%40example.org"
 
 func TestInbound(t *testing.T) {
-	h := harness{fixture(t), NewWithT(t)}
+	testInbound(t, fixture(t))
+}
+
+func TestPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_URL to an empty disposable PostgreSQL database")
+	}
+	g := NewWithT(t)
+	c := fixture(t).config
+	c.databaseURL = dsn
+	gw, err := open(c)
+	g.Expect(err).NotTo(HaveOccurred())
+	pool, _ := gw.db.DB()
+	defer pool.Close()
+	g.Expect(gw.db.Dialector.Name()).To(Equal("postgres"))
+	testInbound(t, gw)
+	reopened, err := open(c)
+	g.Expect(err).NotTo(HaveOccurred())
+	second, _ := reopened.db.DB()
+	defer second.Close()
+	h := harness{reopened, g}
+	h.box()
+	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "agent-ada", "new-client", 1), 409)
+}
+
+//go:generate mockgen -destination=transport_mock_test.go -package=main net/http RoundTripper
+
+func testInbound(t *testing.T, gw *gateway) {
+	t.Helper()
+	h := harness{gw, NewWithT(t)}
 	h.call("POST", "/incoming", "", 404)
 	h.call("POST", incoming, raw, 404)
 	b := h.box()
@@ -113,30 +144,35 @@ func TestInbound(t *testing.T) {
 	h.call("GET", path+"/attachments/1", "", 404)
 	h.call("GET", "/v1/messages/missing", "", 404)
 	var events []object
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var e object
-		json.Unmarshal(body, &e)
+	transport := NewMockRoundTripper(gomock.NewController(t))
+	h.client.Transport = transport
+	transport.EXPECT().RoundTrip(gomock.Any()).Times(2).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		h.Expect(r.Method).To(Equal(http.MethodPost))
+		h.Expect(r.URL.String()).To(Equal(h.callback))
+		h.Expect(r.Header.Get("Content-Type")).To(Equal("application/json"))
+		body, err := io.ReadAll(r.Body)
+		h.Expect(err).NotTo(HaveOccurred())
+		var event object
+		h.Expect(json.Unmarshal(body, &event)).To(Succeed())
 		header := r.Header.Get("X-AgentMail-Signature")
-		stamp, _ := strconv.ParseInt(strings.TrimPrefix(strings.Split(header, ",")[0], "t="), 10, 64)
-		if header != signature("secret", stamp, body) || time.Since(time.Unix(stamp, 0)).Abs() > 5*time.Minute {
-			w.WriteHeader(401)
-			return
-		}
-		events = append(events, e)
+		stamp, err := strconv.ParseInt(strings.TrimPrefix(strings.Split(header, ",")[0], "t="), 10, 64)
+		h.Expect(err).NotTo(HaveOccurred())
+		h.Expect(header).To(Equal(signature("secret", stamp, body)))
+		h.Expect(time.Unix(stamp, 0)).To(BeTemporally("~", time.Now(), 5*time.Minute))
+		events = append(events, event)
+		status := http.StatusOK
 		if len(events) == 1 {
-			w.WriteHeader(503)
+			status = http.StatusServiceUnavailable
 		}
-	}))
-	defer srv.Close()
-	h.callback = srv.URL
+		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+	})
 	h.deliver(t.Context())
 	var job Delivery
 	h.Expect(h.db.Take(&job).Error).To(Succeed())
 	h.Expect(job.Attempts).To(Equal(1))
 	h.Expect(h.db.Model(&job).Update("Next", time.Now().Add(-time.Second)).Error).To(Succeed())
 	h.deliver(t.Context())
-	srv.Close()
 	h.Expect(events).To(HaveLen(2))
 	h.Expect(events[0]).To(Equal(events[1]))
 	h.Expect(events[0]["type"]).To(Equal("message.received"))
@@ -248,4 +284,34 @@ func TestRecovery(t *testing.T) {
 	h.Expect(h.db.Migrator().DropTable(&Inbox{})).To(Succeed())
 	h.call("POST", "/v1/inboxes", createBody, 500)
 	h.call("POST", incoming, raw, 500)
+}
+
+func TestGatewayURLs(t *testing.T) {
+	g := NewWithT(t)
+	env := map[string]string{
+		"MAIL_DOMAIN": "example.org", "API_KEY": "api", "WORKER_KEY": "worker",
+		"WEBHOOK_SECRET": "secret", "CF_ACCOUNT_ID": "abc", "CF_API_TOKEN": "fake",
+		"LOBEHUB_URL":  "https://app.example.org/base/",
+		"DATABASE_URL": "postgresql://db:5432/mail",
+	}
+	load := func() (config, error) { return settings(func(k string) string { return env[k] }) }
+	c, err := load()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(c.callback).To(Equal("https://app.example.org/base/api/agent/accounts/webhooks/agent-mail"))
+	g.Expect(c.databaseURL).To(Equal(env["DATABASE_URL"]))
+	env["WEBHOOK_URL"] = "https://custom.example.org/hook"
+	c, err = load()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(c.callback).To(Equal(env["WEBHOOK_URL"]))
+	env["DATABASE_URL"] = "https://db/mail"
+	_, err = load()
+	g.Expect(err).To(HaveOccurred())
+	delete(env, "DATABASE_URL")
+	delete(env, "WEBHOOK_URL")
+	env["LOBEHUB_URL"] = "https://example.org/?bad"
+	_, err = load()
+	g.Expect(err).To(HaveOccurred())
+	delete(env, "LOBEHUB_URL")
+	_, err = load()
+	g.Expect(err).To(HaveOccurred())
 }

@@ -110,7 +110,11 @@ Use HTTPS and avoid logging envelope query parameters.
 
 ## Callback to LobeHub
 
-POST the event to the configured WEBHOOK_URL with Content-Type application/json.
+The gateway sends a signed JSON POST to the LobeHub server after storing inbound mail.
+For `LOBEHUB_URL=https://app.example.org`, the destination is
+`https://app.example.org/api/agent/accounts/webhooks/agent-mail`.
+A full `WEBHOOK_URL` overrides the derived destination. Leave LobeHub's
+`AGENT_MAIL_WEBHOOK_URL` unset when using the shared signing secret.
 The X-AgentMail-Signature header is `t=<unix seconds>,v1=<hex>`.
 Compute the lowercase HMAC-SHA256 over the decimal timestamp, a literal dot and
 the exact request body with WEBHOOK_SECRET. Keep clocks within five minutes.

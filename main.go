@@ -15,12 +15,14 @@ import (
 	"time"
 
 	"github.com/ncruces/go-sqlite3/gormlite"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 type config struct {
 	domain, suffix, key, workerKey, secret, callback, account, token, path, listen string
+	databaseURL                                                                    string
 }
 
 var (
@@ -31,16 +33,17 @@ var (
 
 func settings(get func(string) string) (config, error) {
 	c := config{
-		domain:    strings.ToLower(get("MAIL_DOMAIN")),
-		suffix:    strings.ToLower(get("MAIL_SUFFIX")),
-		key:       get("API_KEY"),
-		workerKey: get("WORKER_KEY"),
-		secret:    get("WEBHOOK_SECRET"),
-		callback:  get("WEBHOOK_URL"),
-		account:   get("CF_ACCOUNT_ID"),
-		token:     get("CF_API_TOKEN"),
-		path:      get("DB_PATH"),
-		listen:    get("LISTEN_ADDR"),
+		domain:      strings.ToLower(get("MAIL_DOMAIN")),
+		suffix:      strings.ToLower(get("MAIL_SUFFIX")),
+		key:         get("API_KEY"),
+		workerKey:   get("WORKER_KEY"),
+		secret:      get("WEBHOOK_SECRET"),
+		callback:    get("WEBHOOK_URL"),
+		account:     get("CF_ACCOUNT_ID"),
+		token:       get("CF_API_TOKEN"),
+		path:        get("DB_PATH"),
+		databaseURL: get("DATABASE_URL"),
+		listen:      get("LISTEN_ADDR"),
 	}
 	if c.suffix == "" {
 		c.suffix = "-agent"
@@ -50,6 +53,19 @@ func settings(get func(string) string) (config, error) {
 	}
 	if c.listen == "" {
 		c.listen = ":8080"
+	}
+	if c.databaseURL != "" {
+		dbURL, err := url.Parse(c.databaseURL)
+		if err != nil || (dbURL.Scheme != "postgres" && dbURL.Scheme != "postgresql") || dbURL.Hostname() == "" || len(dbURL.Path) < 2 {
+			return c, errors.New("DATABASE_URL must be a PostgreSQL URL with a host and database name")
+		}
+	}
+	if c.callback == "" {
+		site, err := url.Parse(get("LOBEHUB_URL"))
+		if err != nil || site == nil || site.RawQuery != "" || site.Fragment != "" {
+			return c, errors.New("invalid LOBEHUB_URL: expected an HTTPS site URL")
+		}
+		c.callback = site.JoinPath("api/agent/accounts/webhooks/agent-mail").String()
 	}
 	u, err := url.Parse(c.callback)
 	validURL := err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
@@ -62,7 +78,7 @@ func settings(get func(string) string) (config, error) {
 	}
 	keys := map[string]bool{c.key: true, c.workerKey: true, c.secret: true, c.token: true}
 	if !validURL || !validDomain || !suffixPattern.MatchString(c.suffix) || !accountPattern.MatchString(c.account) || keys[""] || len(keys) != 4 {
-		return c, errors.New("invalid mail configuration: check domain, suffix, HTTPS callback, account and distinct secrets")
+		return c, errors.New("invalid mail configuration: check domain, suffix, HTTPS LOBEHUB_URL or WEBHOOK_URL, account and distinct secrets")
 	}
 	return c, nil
 }
@@ -75,12 +91,23 @@ type gateway struct {
 }
 
 func open(c config) (*gateway, error) {
-	db, err := gorm.Open(gormlite.Open(c.path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	var driver gorm.Dialector
+	if c.databaseURL != "" {
+		driver = postgres.Open(c.databaseURL)
+	} else {
+		driver = gormlite.Open(c.path)
+	}
+	db, err := gorm.Open(driver, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent), DisableAutomaticPing: true})
 	if err != nil {
 		return nil, err
 	}
 	pool, _ := db.DB()
+	// Serialize writes for the single dispatcher and the inbox reservation checks.
 	pool.SetMaxOpenConns(1)
+	if err = pool.Ping(); err != nil {
+		pool.Close()
+		return nil, errors.New("cannot connect to database: check DATABASE_URL or DB_PATH")
+	}
 	if err = db.AutoMigrate(&Inbox{}, &Message{}, &Delivery{}); err != nil {
 		pool.Close()
 		return nil, err
