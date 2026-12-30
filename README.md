@@ -12,7 +12,8 @@ signs inbound events for LobeHub. It only needs permission to send email through
    Onboard the same domain for [Email Sending](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/).
    Sending to arbitrary external recipients requires a supported paid plan. Use a token
    scoped to Email Sending. The gateway never edits routing rules.
-2. Generate independent random values for `API_KEY`, `WORKER_KEY` and `WEBHOOK_SECRET`.
+2. Run `cp -n .env.example .env` and edit the [gateway settings](.env.example).
+   Generate independent random values for `API_KEY`, `WORKER_KEY` and `WEBHOOK_SECRET`.
    Supply them to the gateway via your secret manager along with the following settings.
    Use an HTTPS endpoint accessible to the Worker and restrict access to the management
    API to the LobeHub server. Keep the callback reachable from the gateway.
