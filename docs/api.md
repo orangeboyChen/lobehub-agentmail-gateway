@@ -31,18 +31,23 @@ a rejected or indeterminate outbound request. Send UTF-8 JSON unless specified.
 ```
 
 Require clientId and ownerId. The other fields are optional. A missing username
-uses the first 12 hex digits of SHA-256(clientId). The gateway lowercases the prefix and appends the configured suffix.
+uses the first 12 hex digits of SHA-256(clientId). The gateway lowercases the prefix. An omitted or empty
+`MAIL_SUFFIX` adds nothing. For example, configuring `-agent` explicitly issues
+`ada-agent@example.org` instead of `ada@example.org`.
 The combined local part allows ASCII letters, digits, hyphens, underscores and
 internal dots, with no consecutive dots and a maximum of 64 bytes. A prefix
-ending in a dot is valid when the suffix makes it an internal dot. The domain and suffix are
-set at deployment time. Retries with the same active clientId, address and
-owner return the original inbox. Other active claims return 409.
+ending in a dot is valid when the suffix makes it an internal dot. The domain and suffix only affect newly allocated addresses.
+The active clientId is the idempotency key. After checking the owner, a retry
+returns the original mailbox before validating a new candidate address. This
+also applies to generated prefixes and addresses that would now exceed 64 bytes.
+Use a different clientId for a different mailbox. Another owner cannot claim
+the clientId or the original address (409).
 
 A successful request returns 200 with an unwrapped object:
 
 ```json
 {
-  "id": "inb_EXAMPLE", "clientId": "agt_demo-ada", "address": "ada-agent@example.org",
+  "id": "inb_EXAMPLE", "clientId": "agt_demo-ada", "address": "ada@example.org",
   "displayName": "Ada", "endUserId": "user:owner", "metadata": {},
   "createdAt": "2026-01-01T12:00:00Z"
 }
@@ -87,11 +92,11 @@ Example detail with the HTML and text parts omitted from the webhook summary:
   "id":"msg_EXAMPLE","inboxId":"inb_EXAMPLE","direction":"inbound",
   "status":"received","receivedAt":"2026-01-01T12:00:01Z","read":false,
   "from":{"address":"person@example.net","name":"Example"},
-  "to":[{"address":"ada-agent@example.org"}],"subject":"Hello",
+  "to":[{"address":"ada@example.org"}],"subject":"Hello",
   "attachments":[{"index":0,"filename":"note.txt","contentType":"text/plain","size":3}],
   "codes":[],"links":[],"snippet":null,
   "bcc":[],"cc":[],"replyTo":[],"error":null,
-  "envelope":{"from":"person@example.net","to":"ada-agent@example.org"},
+  "envelope":{"from":"person@example.net","to":"ada@example.org"},
   "messageId":"<m@example.net>","inReplyTo":"","references":[],
   "size":500,"text":"Hello","html":"<p>Hello</p>"
 }
@@ -102,7 +107,7 @@ attachments, polling, webhook registration and mailbox listing are outside this 
 
 ## Worker ingestion
 
-`POST /incoming?to=ada-agent%40example.org&from=person%40example.net` requires
+`POST /incoming?to=ada%40example.org&from=person%40example.net` requires
 `Authorization: Bearer <WORKER_KEY>` and the original binary MIME stream.
 Use the SMTP envelope address even for Bcc. The gateway accepts at most 25 MiB.
 It commits a message and its pending delivery together before returning 204.
@@ -132,7 +137,7 @@ the exact request body with WEBHOOK_SECRET. Keep clocks within five minutes.
 {
   "id":"evt_EXAMPLE","createdAt":"2026-01-01T12:00:01Z","type":"message.received",
   "data":{
-    "inbox":{"id":"inb_EXAMPLE","clientId":"agt_demo-ada","address":"ada-agent@example.org"},
+    "inbox":{"id":"inb_EXAMPLE","clientId":"agt_demo-ada","address":"ada@example.org"},
     "message":{"id":"msg_EXAMPLE","inboxId":"inb_EXAMPLE"}
   }
 }

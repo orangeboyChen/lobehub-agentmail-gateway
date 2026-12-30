@@ -27,7 +27,7 @@ type config struct {
 
 var (
 	domainLabel    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	suffixPattern  = regexp.MustCompile(`^[a-z0-9_-]+$`)
+	suffixPattern  = regexp.MustCompile(`^[a-z0-9_-]*$`)
 	accountPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 )
 
@@ -41,9 +41,6 @@ func settings(get func(string) string) (config, error) {
 		account:   get("CF_ACCOUNT_ID"),
 		token:     get("CF_API_TOKEN"),
 		listen:    get("LISTEN_ADDR"),
-	}
-	if c.suffix == "" {
-		c.suffix = "-agent"
 	}
 	if c.listen == "" {
 		c.listen = ":8080"

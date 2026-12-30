@@ -2,7 +2,7 @@
 
 Use LobeHub's native Agent Mail inbox with Cloudflare Email Routing and Email Sending.
 A single catch-all Email Worker forwards raw messages to a Go process. The gateway issues
-addresses such as `ada-agent@example.org`, stores messages in SQLite or PostgreSQL using GORM, and
+addresses such as `ada@example.org`, stores messages in SQLite or PostgreSQL using GORM, and
 signs inbound events for LobeHub. It only needs permission to send email through Cloudflare.
 
 ## Setup
@@ -31,7 +31,7 @@ signs inbound events for LobeHub. It only needs permission to send email through
 | Gateway setting | Meaning |
 | --- | --- |
 | MAIL_DOMAIN | Required ASCII domain, e.g. example.org |
-| MAIL_SUFFIX | Local-part suffix, defaults to `-agent` |
+| MAIL_SUFFIX | Optional local-part suffix. Empty by default. Set `-agent` for `ada-agent@example.org`. |
 | API_KEY | Deployment-wide LobeHub API bearer secret |
 | WORKER_KEY | Inbound-only Worker bearer secret |
 | WEBHOOK_SECRET | Shared callback signing secret |
@@ -55,6 +55,15 @@ values. Use shared signing for new mailboxes.
 Existing third-party inbox IDs and per-account secrets are not migrated.
 
 ## Operating model
+
+### Changing the address format
+
+With `MAIL_DOMAIN=example.org`, omitting `MAIL_SUFFIX` or setting it to an empty
+string issues `ada@example.org`. Set `MAIL_SUFFIX=-agent` or another suffix explicitly
+to append it to new addresses. Existing mailboxes keep their address, inbox ID,
+owner and mail. A retry with the same active client ID and owner returns the
+stored mailbox even after a configuration change. Use a fresh client ID for a
+new mailbox. Keep the original domain routed while any of its addresses are active.
 
 ### Storage
 

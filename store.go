@@ -67,6 +67,10 @@ func hash(data []byte) string {
 
 var localPart = regexp.MustCompile(`^[a-z0-9_-][a-z0-9_.-]*$`)
 
+func validLocalPart(local string) bool {
+	return len(local) <= 64 && localPart.MatchString(local) && !strings.Contains(local, "..") && !strings.HasSuffix(local, ".")
+}
+
 func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 	var in struct{ ClientID, OwnerID, EndUserID, DisplayName, Username string }
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&in) != nil || in.ClientID == "" || in.OwnerID == "" {
@@ -77,20 +81,27 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = hash([]byte(in.ClientID))[:12]
 	}
-	local := name + g.suffix
-	if len(local) > 64 || !localPart.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
-		fail(w, 422, "invalid_username")
-		return
-	}
-	address := local + "@" + g.domain
 	client := in.ClientID
-	box := Inbox{ID: id("inb_"), ClientID: client, Owner: in.OwnerID, Address: address, EndUserID: in.EndUserID, DisplayName: in.DisplayName, ActiveAddress: &address, ActiveClient: &client}
+	var box Inbox
+	invalid := errors.New("invalid local part")
 	conflict := errors.New("address reserved")
 	err := g.db.Transaction(func(tx *gorm.DB) error {
 		var prior Inbox
 		err := tx.Where(&Inbox{ActiveClient: &client}).Take(&prior).Error
 		if err == nil {
-			if prior.Owner != in.OwnerID || prior.Address != address {
+			// A retry must keep the issued ID and address even after the
+			// domain or suffix changes. Only active reservations participate.
+			if prior.Owner != in.OwnerID {
+				return conflict
+			}
+			// Older rows have no separate username field. Match the requested
+			// prefix against the issued local part, never the current suffix.
+			issued, _, _ := strings.Cut(prior.Address, "@")
+			rest, matches := strings.CutPrefix(issued, name)
+			if !matches || !suffixPattern.MatchString(rest) {
+				if !validLocalPart(name + g.suffix) {
+					return invalid
+				}
 				return conflict
 			}
 			box = prior
@@ -99,6 +110,11 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		local := name + g.suffix
+		if !validLocalPart(local) {
+			return invalid
+		}
+		address := local + "@" + g.domain
 		// A released address can have several historical rows. Only the
 		// active address index identifies the current mailbox.
 		if _, err := active(tx, address); err == nil {
@@ -115,8 +131,17 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		box = Inbox{
+			ID: id("inb_"), ClientID: client, Owner: in.OwnerID, Address: address,
+			EndUserID: in.EndUserID, DisplayName: in.DisplayName,
+			ActiveAddress: &address, ActiveClient: &client,
+		}
 		return tx.Create(&box).Error
 	})
+	if errors.Is(err, invalid) {
+		fail(w, 422, "invalid_username")
+		return
+	}
 	if errors.Is(err, conflict) {
 		fail(w, 409, "identifier_taken")
 		return
