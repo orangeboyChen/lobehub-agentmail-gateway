@@ -6,7 +6,7 @@ test("forward raw MIME, reject permanent failures and propagate transient failur
   const env = { GATEWAY_URL: "https://gateway.example.org", WORKER_KEY: "fixture" };
   const rejected = [];
   const message = {
-    from: "alice+test@example.net", to: "a-agent@example.org", raw: new Uint8Array([0, 255]),
+    from: "alice+test@example.net", to: "a@example.org", raw: new Uint8Array([0, 255]),
     setReject: (reason) => rejected.push(reason),
   };
   let status = 204;

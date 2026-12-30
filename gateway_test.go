@@ -74,10 +74,10 @@ func TestLifecycle(t *testing.T) {
 	h.Expect(w.Code).To(Equal(401))
 	h.call("GET", "/healthz", "", 204)
 	b := h.box()
-	h.Expect(b.Address).To(Equal("ada-agent@example.org"))
+	h.Expect(b.Address).To(Equal("ada@example.org"))
 	h.Expect(b.EndUserID).To(Equal("user:u1"))
 	h.Expect(h.box().ID).To(Equal(b.ID))
-	for _, body := range []string{"{}", strings.Replace(createBody, "Ada", "..bad", 2), strings.Replace(createBody, "Ada", strings.Repeat("a", 59), 2)} {
+	for _, body := range []string{"{}", strings.Replace(createBody, "Ada", "..bad", 2), strings.Replace(createBody, "Ada", strings.Repeat("a", 65), 2)} {
 		h.call("POST", "/v1/inboxes", body, 422)
 	}
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "u1", "other", 2), 409)
@@ -87,11 +87,11 @@ func TestLifecycle(t *testing.T) {
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "u1", "other", 2), 409)
 	h.Expect(h.box().ID).NotTo(Equal(b.ID))
 	h.call("DELETE", "/v1/inboxes/"+b.Address, "", 204)
-	h.Expect(h.call("POST", "/v1/inboxes", `{"ownerId":"u","clientId":"agt"}`, 200)).To(ContainSubstring("-agent@example.org"))
+	h.Expect(h.call("POST", "/v1/inboxes", `{"ownerId":"u","clientId":"agt"}`, 200)).To(ContainSubstring(hash([]byte("agt"))[:12] + "@example.org"))
 }
 
 const raw = "From: Bob <bob@example.net>\r\nReply-To: answer@example.net\r\nSubject: Hello\r\nMessage-ID: <parent@example.net>\r\nIn-Reply-To: <root@example.net>\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<p>Hi</p><script>skip</script>\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--x--\r\n"
-const incoming = "/incoming?from=bob%40example.net&to=Ada-agent%40example.org"
+const incoming = "/incoming?from=bob%40example.net&to=Ada%40example.org"
 
 func TestInbound(t *testing.T) {
 	testInbound(t, fixture(t))
@@ -304,6 +304,18 @@ func TestGatewayURLs(t *testing.T) {
 	g.Expect(c.callback).To(Equal("https://app.example.org/base/api/agent/accounts/webhooks/agent-mail"))
 	g.Expect(c.database.Name()).To(Equal("postgres"))
 	env["LOBEHUB_URL"] = "http://lobehub:3210"
+	g.Expect(c.suffix).To(BeEmpty())
+	env["MAIL_SUFFIX"] = ""
+	c, err = load()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(c.suffix).To(BeEmpty())
+	env["MAIL_SUFFIX"] = "-Team"
+	c, err = load()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(c.suffix).To(Equal("-team"))
+	env["MAIL_SUFFIX"] = "@bad"
+	_, err = load()
+	g.Expect(err).To(HaveOccurred())
 	env["MAIL_SUFFIX"] = strings.Repeat("a", 49)
 	c, err = load()
 	g.Expect(err).NotTo(HaveOccurred())
@@ -334,4 +346,53 @@ func TestGatewayURLs(t *testing.T) {
 	delete(env, "LOBEHUB_URL")
 	_, err = load()
 	g.Expect(err).To(HaveOccurred())
+}
+
+func TestSuffixChangeKeepsIssuedMailbox(t *testing.T) {
+	h := harness{fixture(t), NewWithT(t)}
+	h.suffix = "-agent"
+	first := h.box()
+	h.Expect(first.Address).To(Equal("ada-agent@example.org"))
+	oldRoute := strings.Replace(incoming, "to=Ada%40", "to=Ada-agent%40", 1)
+	h.call("POST", oldRoute, raw, 204)
+	var saved Message
+	h.Expect(h.db.Take(&saved).Error).To(Succeed())
+
+	// Reopen the same database with the new default, as on a restart.
+	c := h.config
+	c.suffix = ""
+	reopened, err := open(c)
+	h.Expect(err).NotTo(HaveOccurred())
+	pool, _ := reopened.db.DB()
+	defer pool.Close()
+	h.gateway = reopened
+	h.Expect(h.box()).To(Equal(first))
+	h.Expect(h.call("GET", "/v1/messages/"+saved.ID+"/raw", "", 200)).To(Equal(raw))
+	h.call("POST", oldRoute, raw, 204)
+	h.call("POST", incoming, raw, 404)
+	h.call("POST", "/v1/inboxes", strings.ReplaceAll(createBody, "u1", "other"), 409)
+	h.call("POST", "/v1/inboxes", strings.ReplaceAll(createBody, "Ada", "Other"), 409)
+	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "agent-ada", "second", 1), 200)
+	h.call("POST", incoming, raw, 204)
+	h.Expect(h.box().ID).To(Equal(first.ID))
+	var messages []Message
+	h.Expect(h.db.Find(&messages).Error).To(Succeed())
+	h.Expect(messages).To(HaveLen(2))
+	h.call("DELETE", "/v1/inboxes/"+first.ID, "", 204)
+	h.suffix = "-agent"
+	h.call("POST", "/v1/inboxes", strings.ReplaceAll(createBody, "u1", "other"), 409)
+}
+
+func TestSuffixChangeBeforeValidation(t *testing.T) {
+	h := harness{fixture(t), NewWithT(t)}
+	body := strings.ReplaceAll(createBody, "Ada", strings.Repeat("x", 64))
+	initial := h.call("POST", "/v1/inboxes", body, 200)
+	h.suffix = "_team"
+	h.Expect(h.call("POST", "/v1/inboxes", body, 200)).To(MatchJSON(initial))
+	h.call("POST", "/v1/inboxes", strings.Replace(body, "agent-ada", "second", 1), 422)
+	h.suffix = "-agent"
+	dotted := strings.ReplaceAll(strings.Replace(createBody, "agent-ada", "dot-client", 1), "Ada", "Ada.")
+	old := h.call("POST", "/v1/inboxes", dotted, 200)
+	h.suffix = ""
+	h.Expect(h.call("POST", "/v1/inboxes", dotted, 200)).To(MatchJSON(old))
 }
