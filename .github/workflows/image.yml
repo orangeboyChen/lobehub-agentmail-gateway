@@ -22,7 +22,7 @@ jobs:
           docker run -d --name gateway -p 127.0.0.1:8080:8080 \
             -e MAIL_DOMAIN=example.org -e API_KEY=fixture -e WORKER_KEY=worker \
             -e WEBHOOK_URL=https://example.org/hook -e WEBHOOK_SECRET=secret \
-            -e CF_ACCOUNT_ID=fixture -e CF_API_TOKEN=fixture gateway:local
+            -e CF_ACCOUNT_ID=fixture -e CF_API_TOKEN=send-fixture gateway:local
           trap 'docker logs gateway; docker rm -f gateway' EXIT
           curl -fsS --retry 15 --retry-connrefused http://127.0.0.1:8080/healthz
           curl -fsS -H 'Authorization: Bearer fixture' -d '{"clientId":"smoke","username":"ci","ownerId":"u"}' \
