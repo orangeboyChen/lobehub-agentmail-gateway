@@ -1,0 +1,82 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional explicit version (v1.2.3)
+        type: string
+      bump:
+        description: Increment when version is empty
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+concurrency:
+  group: release
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$(git rev-parse origin/main)"
+          python3 scripts/version.py >> "$GITHUB_OUTPUT"
+  checks:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+  images:
+    needs: checks
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      publish: true
+  release:
+    needs: [validate, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: digest-*
+          merge-multiple: true
+      - name: Build release archives
+        run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o gateway .
+            tar czf "dist/gateway-$VERSION-linux-$arch.tar.gz" gateway README.md docs/api.md worker/index.mjs
+          done
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+      - name: Publish multi-platform image and GitHub release
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:$VERSION" -t "$image:latest" "$(cat digest-amd64)" "$(cat digest-arm64)"
+          docker buildx imagetools inspect "$image:$VERSION" --raw | jq -e '[.manifests[].platform.architecture] | sort == ["amd64","arm64"]'
+          gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes dist/*

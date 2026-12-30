@@ -1,0 +1,190 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+)
+
+type Inbox struct {
+	ID            string    `json:"id" gorm:"primaryKey"`
+	Address       string    `json:"address" gorm:"index"`
+	ClientID      string    `json:"clientId"`
+	DisplayName   string    `json:"displayName"`
+	EndUserID     string    `json:"endUserId"`
+	CreatedAt     time.Time `json:"createdAt"`
+	Owner         string    `json:"-"`
+	ActiveAddress *string   `json:"-" gorm:"uniqueIndex"`
+	ActiveClient  *string   `json:"-" gorm:"uniqueIndex"`
+}
+
+type Message struct {
+	ID          string `gorm:"primaryKey"`
+	InboxID     string `gorm:"index"`
+	Detail      []byte
+	Raw         []byte
+	Fingerprint string `gorm:"index"`
+	CreatedAt   time.Time
+}
+
+type Delivery struct {
+	ID        string `gorm:"primaryKey"`
+	MessageID string `gorm:"uniqueIndex"`
+	Attempts  int
+	Next      time.Time `gorm:"index"`
+	CreatedAt time.Time
+}
+
+func write(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+func fail(w http.ResponseWriter, status int, code string) {
+	write(w, status, object{"error": object{"code": code, "message": code}})
+}
+
+type object = map[string]any
+
+func id(prefix string) string { return prefix + rand.Text() }
+func hash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+var localPart = regexp.MustCompile(`^[a-z0-9_-][a-z0-9_.-]*$`)
+
+func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
+	var in struct{ ClientID, OwnerID, EndUserID, DisplayName, Username string }
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&in) != nil || in.ClientID == "" || in.OwnerID == "" {
+		fail(w, 422, "validation_error")
+		return
+	}
+	name := strings.ToLower(in.Username)
+	if name == "" {
+		name = hash([]byte(in.ClientID))[:12]
+	}
+	if len(name+g.suffix) > 64 || !localPart.MatchString(name) || strings.Contains(name, "..") || strings.HasSuffix(name, ".") {
+		fail(w, 422, "invalid_username")
+		return
+	}
+	address := name + g.suffix + "@" + g.domain
+	client := in.ClientID
+	box := Inbox{ID: id("inb_"), ClientID: client, Owner: in.OwnerID, Address: address, EndUserID: in.EndUserID, DisplayName: in.DisplayName, ActiveAddress: &address, ActiveClient: &client}
+	conflict := errors.New("address reserved")
+	err := g.db.Transaction(func(tx *gorm.DB) error {
+		var prior Inbox
+		err := tx.Where(&Inbox{ActiveClient: &client}).Take(&prior).Error
+		if err == nil {
+			if prior.Owner != in.OwnerID || prior.Address != address {
+				return conflict
+			}
+			box = prior
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		var held Inbox
+		err = tx.Where(&Inbox{Address: address}).Take(&held).Error
+		if err == nil && (held.Owner != in.OwnerID || held.ActiveAddress != nil) {
+			return conflict
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return tx.Create(&box).Error
+	})
+	if errors.Is(err, conflict) {
+		fail(w, 409, "identifier_taken")
+		return
+	}
+	if err != nil {
+		fail(w, 500, "storage_error")
+		return
+	}
+	write(w, 200, struct {
+		Inbox
+		Metadata object `json:"metadata"`
+	}{box, object{}})
+}
+
+func active(db *gorm.DB, key string) (Inbox, error) {
+	var box Inbox
+	var filter Inbox
+	if strings.Contains(key, "@") {
+		key = strings.ToLower(key)
+		filter.ActiveAddress = &key
+	} else {
+		filter.ID = key
+	}
+	err := db.Where(&filter).Take(&box).Error
+	if err == nil && box.ActiveAddress == nil {
+		err = gorm.ErrRecordNotFound
+	}
+	return box, err
+}
+
+func missing(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(w, 404, "not_found")
+	} else if err != nil {
+		fail(w, 500, "storage_error")
+	}
+	return err != nil
+}
+
+func (g *gateway) release(w http.ResponseWriter, r *http.Request) {
+	err := g.db.Transaction(func(tx *gorm.DB) error {
+		box, err := active(tx, r.PathValue("inbox"))
+		if err != nil {
+			return err
+		}
+		return tx.Model(&box).Select("ActiveAddress", "ActiveClient").Updates(Inbox{}).Error
+	})
+	if !missing(w, err) {
+		w.WriteHeader(204)
+	}
+}
+
+func (g *gateway) read(w http.ResponseWriter, r *http.Request) {
+	var msg Message
+	if missing(w, g.db.Take(&msg, Message{ID: r.PathValue("id")}).Error) {
+		return
+	}
+	if _, err := active(g.db, msg.InboxID); missing(w, err) {
+		return
+	}
+	switch {
+	case strings.HasSuffix(r.Pattern, "/raw"):
+		if len(msg.Raw) == 0 {
+			fail(w, 404, "no_source")
+			return
+		}
+		w.Header().Set("Content-Type", "message/rfc822")
+		w.Write(msg.Raw)
+	case r.PathValue("index") != "":
+		i, err := strconv.Atoi(r.PathValue("index"))
+		_, parts, parseErr := parseMail(msg.Raw)
+		if err != nil || parseErr != nil || i < 0 || i >= len(parts) {
+			fail(w, 404, "no_attachment")
+			return
+		}
+		w.Header().Set("Content-Type", parts[i].mime)
+		w.Header().Set("Content-Disposition", "attachment")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Write(parts[i].data)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(msg.Detail)
+	}
+}

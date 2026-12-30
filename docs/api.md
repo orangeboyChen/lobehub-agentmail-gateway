@@ -1,0 +1,135 @@
+# Gateway API
+
+This document covers the routes used by the LobeHub v2.3.13-canary.7
+[mail provider](https://github.com/lobehub/lobehub/blob/v2.3.13-canary.7/apps/server/src/services/agentIdentity/providers/agentMail.ts).
+The gateway uses a single trusted deployment and a fixed webhook target.
+All examples are synthetic. All times are RFC 3339 unless explicitly marked as Unix seconds.
+
+## Authentication and errors
+
+Send `Authorization: Bearer <API_KEY>` on every /v1 request. The server key can
+access every mailbox. Keep it server-side. Only the Worker uses `WORKER_KEY`.
+`GET /healthz` is unauthenticated and returns 204 for a running process.
+
+JSON errors use `{"error":{"code":"not_found","message":"not_found"}}`.
+Expect 401 for invalid credentials, 404 for missing or released resources,
+409 for reservations, 422 for invalid input, 500 for storage errors and 502 for
+a rejected or indeterminate outbound request. Send UTF-8 JSON unless specified.
+
+## Mailboxes
+
+### POST /v1/inboxes
+
+```json
+{
+  "clientId": "agt_demo-ada",
+  "ownerId": "owner",
+  "endUserId": "user:owner",
+  "username": "ada",
+  "displayName": "Ada"
+}
+```
+
+Require clientId and ownerId. The other fields are optional. A missing username
+uses the first 12 hex digits of SHA-256(clientId). The normalized prefix accepts
+ASCII letters, digits, hyphens, underscores and internal dots. The local part
+including the suffix may contain at most 64 bytes. The domain and suffix are
+set at deployment time. Retries with the same active clientId, address and
+owner return the original inbox. Other active claims return 409.
+
+A successful request returns 200 with an unwrapped object:
+
+```json
+{
+  "id": "inb_EXAMPLE", "clientId": "agt_demo-ada", "address": "ada-agent@example.org",
+  "displayName": "Ada", "endUserId": "user:owner", "metadata": {},
+  "createdAt": "2026-01-01T12:00:00Z"
+}
+```
+
+### DELETE /v1/inboxes/{idOrAddress}
+
+Returns 204 on release and 404 when already gone. Prefer the opaque ID to protect
+a newly reopened address from a late delete. The original owner retains the
+reservation indefinitely. Reopening allocates a new inbox ID. Old messages stay
+isolated. No routing rule is changed.
+
+## Messages
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| GET | /v1/messages/{id} | 200 JSON detail for an active inbox |
+| GET | /v1/messages/{id}/raw | Original inbound message/rfc822 bytes. Outbound returns 404. |
+| GET | /v1/messages/{id}/attachments/{index} | Decoded binary, zero-based MIME attachment index |
+| POST | /v1/inboxes/{id}/messages | Send one message from the active inbox |
+| POST | /v1/messages/{id}/reply | Resolve the original inbox and recipient on the server |
+
+A send request takes `{"to":["person@example.net"],"subject":"Hello","text":"Hi","html":"<p>Hi</p>"}`.
+Supply one bare recipient and at least one body. A reply takes
+`{"text":"Thanks","html":"<p>Thanks</p>"}`. The first Reply-To takes precedence over
+From for inbound messages. Replying to an outbound message keeps its recipient.
+The gateway adds Re: when needed and derives In-Reply-To and References from the parent.
+
+Both operations return the stored message detail with HTTP 200 on delivery or queueing.
+The internal id identifies a gateway record. messageId is the RFC Message-ID returned
+by Cloudflare or read from the incoming headers. A 502 or connection timeout may
+leave delivery uncertain. Inspect the Cloudflare activity log before resubmitting.
+The gateway never retries an outbound send automatically. Each new POST is a new
+operation. Queued status is a snapshot. Subsequent delivery events are not tracked.
+
+Example detail with the HTML and text parts omitted from the webhook summary:
+
+```json
+{
+  "id":"msg_EXAMPLE","inboxId":"inb_EXAMPLE","direction":"inbound",
+  "status":"received","receivedAt":"2026-01-01T12:00:01Z","read":false,
+  "from":{"address":"person@example.net","name":"Example"},
+  "to":[{"address":"ada-agent@example.org"}],"subject":"Hello",
+  "attachments":[{"index":0,"filename":"note.txt","contentType":"text/plain","size":3}],
+  "codes":[],"links":[],"snippet":null,
+  "bcc":[],"cc":[],"replyTo":[],"error":null,
+  "envelope":{"from":"person@example.net","to":"ada-agent@example.org"},
+  "messageId":"<m@example.net>","inReplyTo":"","references":[],
+  "size":500,"text":"Hello","html":"<p>Hello</p>"
+}
+```
+
+The gateway derives plain text for HTML-only mail. Code and link extraction, outbound
+attachments, polling, webhook registration and mailbox listing are outside this subset.
+
+## Worker ingestion
+
+`POST /incoming?to=ada-agent%40example.org&from=person%40example.net` requires
+`Authorization: Bearer <WORKER_KEY>` and the original binary MIME stream.
+Use the SMTP envelope address even for Bcc. The gateway accepts at most 25 MiB.
+It commits a message and its pending delivery together before returning 204.
+An identical raw message from the same envelope sender to the same mailbox
+within 24 hours also returns 204 without a second event. The Worker rejects
+404, 413 and 422 permanently. It propagates transient failures to Email Routing.
+Use HTTPS and avoid logging envelope query parameters.
+
+## Callback to LobeHub
+
+POST the event to the configured WEBHOOK_URL with Content-Type application/json.
+The X-AgentMail-Signature header is `t=<unix seconds>,v1=<hex>`.
+Compute the lowercase HMAC-SHA256 over the decimal timestamp, a literal dot and
+the exact request body with WEBHOOK_SECRET. Keep clocks within five minutes.
+
+```json
+{
+  "id":"evt_EXAMPLE","createdAt":"2026-01-01T12:00:01Z","type":"message.received",
+  "data":{
+    "inbox":{"id":"inb_EXAMPLE","clientId":"agt_demo-ada","address":"ada-agent@example.org"},
+    "message":{"id":"msg_EXAMPLE","inboxId":"inb_EXAMPLE"}
+  }
+}
+```
+
+Normally data.message contains the summary fields through snippet in the example
+detail. The compact form above is used for oversized summaries. LobeHub fetches
+the detail and raw source after verification. A 2xx acknowledges delivery even
+if wake rules suppress the agent. Other responses and transport errors trigger
+persistent exponential retries from 2 to 1024 seconds. Each retry reuses the
+event ID with a fresh signature. Pending events for released inboxes are discarded.
+The gateway retries failed notifications after restart. It cannot guarantee exactly
+one agent run across network or application failures.

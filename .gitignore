@@ -1,0 +1,6 @@
+/lobehub-agentmail-gateway
+*.db
+*.db-*
+.env*
+coverage.out
+/dist/
