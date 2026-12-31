@@ -39,4 +39,6 @@ jobs:
         run: |
           go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
           go tool cover -func coverage.out | tee -a "$GITHUB_STEP_SUMMARY"
-          awk 'NR>1 {total+=$2; if ($3>0) hit+=$2} END {exit !(total && hit*100>90*total)}' coverage.out
+          # Go emits the same instrumented blocks for multiple test packages.
+          # Count each source block once and mark it covered if any test hit it.
+          awk 'NR>1 {statements[$1]=$2; if ($3>0) covered[$1]=1} END {for (block in statements) {total+=statements[block]; if (covered[block]) hit+=statements[block]} exit !(total && hit*100>90*total)}' coverage.out
