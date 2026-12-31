@@ -88,7 +88,7 @@ For advanced configuration, see [`.env.example`](.env.example) and the [API refe
 
 Build the executable with `go build -o gateway ./cmd/gateway`, or run it with `go run ./cmd/gateway` after exporting the settings in `.env`. The Go entry point lives in `cmd/gateway`; `internal/config` handles environment settings, `internal/store` owns the GORM models and connection, `internal/mail` handles MIME parsing and Cloudflare sending, and `internal/gateway` implements HTTP routes and webhook delivery. The Cloudflare Worker is in `worker/`; release-only scripts are in `.github/scripts/`.
 
-Run `go test -race -coverpkg=./... ./...` for the Go tests and `node --test worker/index.test.mjs` for Worker tests. Set `TEST_POSTGRES_URL` to a disposable PostgreSQL database to exercise that backend. Run `go generate ./...` with GoMock v0.6.0 to regenerate test doubles.
+Run `go test -count=1 -race -coverpkg=./... ./...` for the Go tests and `node --test worker/index.test.mjs` for Worker tests. Set `TEST_POSTGRES_URL` to a disposable PostgreSQL database to exercise that backend. Run `go generate ./...` with GoMock v0.6.0 to regenerate test doubles and `golangci-lint run` with v2.12.2 to run the configured Go linters.
 
 ## License
 

@@ -28,6 +28,11 @@ jobs:
           python3 -B -m unittest discover -s .github/scripts
       - name: Run golint
         run: go run golang.org/x/lint/golint@v0.0.0-20241112194109-818c5a804067 -set_exit_status ./...
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.12.2
+          args: --timeout=5m
       - name: Verify GoMock test doubles
         run: |
           go install go.uber.org/mock/mockgen@v0.6.0
@@ -37,7 +42,7 @@ jobs:
         env:
           TEST_POSTGRES_URL: postgres://gateway:fixture@127.0.0.1:5432/gateway_test?sslmode=disable
         run: |
-          go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+          go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
           go tool cover -func coverage.out | tee -a "$GITHUB_STEP_SUMMARY"
           # Go emits the same instrumented blocks for multiple test packages.
           # Count each source block once and mark it covered if any test hit it.
