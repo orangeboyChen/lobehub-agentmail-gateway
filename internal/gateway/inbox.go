@@ -6,12 +6,18 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/config"
 	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/store"
 )
+
+const revivalWindow = 30 * 24 * time.Hour
+
+var errAmbiguousInbox = errors.New("reopened address requires inbox ID")
 
 var localPart = regexp.MustCompile(`^[a-z0-9_-][a-z0-9_.-]*$`)
 
@@ -72,8 +78,14 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var held store.Inbox
-		err = tx.Where(&store.Inbox{Address: address}).Take(&held).Error
-		if err == nil && held.Owner != in.OwnerID {
+		// A later release renews only the original owner's revival window. If
+		// the most recent release expired, the address is permanently retired.
+		err = tx.Where(&store.Inbox{Address: address}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "released_at"}, Desc: true}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}, Desc: true}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Take(&held).Error
+		now := g.now().UTC().Truncate(time.Microsecond)
+		if err == nil && (held.Owner != in.OwnerID || held.ReleasedAt == nil || !now.Before(held.ReleasedAt.Add(revivalWindow))) {
 			return conflict
 		}
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -106,12 +118,30 @@ func (g *gateway) create(w http.ResponseWriter, r *http.Request) {
 
 func (g *gateway) release(w http.ResponseWriter, r *http.Request) {
 	err := g.db.Transaction(func(tx *gorm.DB) error {
-		box, err := store.Active(tx, r.PathValue("inbox"))
+		key := r.PathValue("inbox")
+		box, err := store.Active(tx, key)
 		if err != nil {
 			return err
 		}
-		return tx.Model(&box).Select("ActiveAddress", "ActiveClient").Updates(store.Inbox{}).Error
+		if strings.Contains(key, "@") {
+			// An address cannot distinguish a late retry from a release of the
+			// new inbox. Preserve address-based release only for first issuance.
+			var count int64
+			if err := tx.Model(&store.Inbox{}).Where(&store.Inbox{Address: box.Address}).Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 1 {
+				return errAmbiguousInbox
+			}
+		}
+		now := g.now().UTC().Truncate(time.Microsecond)
+		// Timestamp the release atomically with removal of the routing keys.
+		return tx.Model(&box).Select("ActiveAddress", "ActiveClient", "ReleasedAt").Updates(store.Inbox{ReleasedAt: &now}).Error
 	})
+	if errors.Is(err, errAmbiguousInbox) {
+		fail(w, 409, "ambiguous_inbox")
+		return
+	}
 	if !missing(w, err) {
 		w.WriteHeader(204)
 	}

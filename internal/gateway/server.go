@@ -18,6 +18,7 @@ type gateway struct {
 	db     *gorm.DB
 	sender Sender
 	client *http.Client
+	now    func() time.Time
 }
 
 func open(c config.Config) (*gateway, error) {
@@ -26,7 +27,7 @@ func open(c config.Config) (*gateway, error) {
 		return nil, err
 	}
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &gateway{c, db, mail.NewCloudflare(client, "https://api.cloudflare.com/client/v4/accounts/"+c.Account+"/email/sending/send", c.Token), client}, nil
+	return &gateway{Config: c, db: db, sender: mail.NewCloudflare(client, "https://api.cloudflare.com/client/v4/accounts/"+c.Account+"/email/sending/send", c.Token), client: client, now: time.Now}, nil
 }
 
 func (g *gateway) routes() http.Handler {

@@ -89,8 +89,10 @@ func TestLifecycle(t *testing.T) {
 	h.call("DELETE", "/v1/inboxes/"+b.ID, "", 204)
 	h.call("DELETE", "/v1/inboxes/"+b.ID, "", 404)
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "u1", "other", 2), 409)
-	h.Expect(h.box().ID).NotTo(Equal(b.ID))
-	h.call("DELETE", "/v1/inboxes/"+b.Address, "", 204)
+	reopened := h.box()
+	h.Expect(reopened.ID).NotTo(Equal(b.ID))
+	h.call("DELETE", "/v1/inboxes/"+b.Address, "", 409)
+	h.call("DELETE", "/v1/inboxes/"+reopened.ID, "", 204)
 	h.Expect(h.call("POST", "/v1/inboxes", `{"ownerId":"u","clientId":"agt"}`, 200)).To(ContainSubstring(hash([]byte("agt"))[:12] + "@example.org"))
 }
 
@@ -124,6 +126,7 @@ func TestPostgres(t *testing.T) {
 	h := harness{reopened, g}
 	h.box()
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "agent-ada", "new-client", 1), 409)
+	testRevivalWindow(t, reopened)
 }
 
 //go:generate mockgen -destination=transport_mock_test.go -package=gateway net/http RoundTripper

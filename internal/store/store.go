@@ -3,8 +3,10 @@ package store
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -22,6 +24,16 @@ func Open(dialector gorm.Dialector) (*gorm.DB, error) {
 		return nil, errors.New("cannot connect to database: check DATABASE_URL")
 	}
 	if err = db.AutoMigrate(&Inbox{}, &Message{}, &Delivery{}); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	// Legacy releases predate the release timestamp. Give this unknown history a
+	// conservative full revival window beginning at the first successful upgrade.
+	// The predicate makes this backfill idempotent on all subsequent restarts.
+	if err = db.Model(&Inbox{}).
+		Where(clause.Eq{Column: "active_address", Value: nil}).
+		Where(clause.Eq{Column: "released_at", Value: nil}).
+		Update("ReleasedAt", time.Now().UTC().Truncate(time.Microsecond)).Error; err != nil {
 		pool.Close()
 		return nil, err
 	}
