@@ -1,4 +1,4 @@
-package main
+package gateway
 
 import (
 	"context"
@@ -17,12 +17,16 @@ import (
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
 	"gorm.io/gorm/clause"
+
+	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/config"
+	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/mail"
+	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/store"
 )
 
 func fixture(t *testing.T) *gateway {
 	t.Helper()
 	cfg := map[string]string{"MAIL_DOMAIN": "Example.org", "API_KEY": "api", "WORKER_KEY": "worker", "WEBHOOK_SECRET": "secret", "LOBEHUB_URL": "https://app.example.org", "CF_ACCOUNT_ID": "abc", "CF_API_TOKEN": "fake", "DATABASE_URL": "sqlite://" + filepath.Join(t.TempDir(), "test.db")}
-	c, err := settings(func(k string) string { return cfg[k] })
+	c, err := config.Load(func(k string) string { return cfg[k] })
 	g := NewWithT(t)
 	g.Expect(err).NotTo(HaveOccurred())
 	gw, err := open(c)
@@ -52,8 +56,8 @@ func (h harness) call(method, path, body string, status int) string {
 
 const createBody = `{"clientId":"agent-ada","ownerId":"u1","endUserId":"user:u1","displayName":"Ada","username":"Ada"}`
 
-func (h harness) box() Inbox {
-	var b Inbox
+func (h harness) box() store.Inbox {
+	var b store.Inbox
 	h.Expect(json.Unmarshal([]byte(h.call("POST", "/v1/inboxes", createBody, 200)), &b)).To(Succeed())
 	return b
 }
@@ -85,8 +89,10 @@ func TestLifecycle(t *testing.T) {
 	h.call("DELETE", "/v1/inboxes/"+b.ID, "", 204)
 	h.call("DELETE", "/v1/inboxes/"+b.ID, "", 404)
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "u1", "other", 2), 409)
-	h.Expect(h.box().ID).NotTo(Equal(b.ID))
-	h.call("DELETE", "/v1/inboxes/"+b.Address, "", 204)
+	reopened := h.box()
+	h.Expect(reopened.ID).NotTo(Equal(b.ID))
+	h.call("DELETE", "/v1/inboxes/"+b.Address, "", 409)
+	h.call("DELETE", "/v1/inboxes/"+reopened.ID, "", 204)
 	h.Expect(h.call("POST", "/v1/inboxes", `{"ownerId":"u","clientId":"agt"}`, 200)).To(ContainSubstring(hash([]byte("agt"))[:12] + "@example.org"))
 }
 
@@ -103,10 +109,10 @@ func TestPostgres(t *testing.T) {
 		t.Skip("set TEST_POSTGRES_URL to an empty disposable PostgreSQL database")
 	}
 	g := NewWithT(t)
-	c := fixture(t).config
-	driver, err := databaseDriver(dsn)
+	c := fixture(t).Config
+	driver, err := config.DatabaseDriver(dsn)
 	g.Expect(err).NotTo(HaveOccurred())
-	c.database = driver
+	c.Database = driver
 	gw, err := open(c)
 	g.Expect(err).NotTo(HaveOccurred())
 	pool, _ := gw.db.DB()
@@ -120,9 +126,10 @@ func TestPostgres(t *testing.T) {
 	h := harness{reopened, g}
 	h.box()
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "agent-ada", "new-client", 1), 409)
+	testRevivalWindow(t, reopened)
 }
 
-//go:generate mockgen -destination=transport_mock_test.go -package=main net/http RoundTripper
+//go:generate mockgen -destination=transport_mock_test.go -package=gateway net/http RoundTripper
 
 func testInbound(t *testing.T, gw *gateway) {
 	t.Helper()
@@ -134,7 +141,7 @@ func testInbound(t *testing.T, gw *gateway) {
 	for range 2 {
 		h.call("POST", incoming, raw, 204)
 	}
-	var messages []Message
+	var messages []store.Message
 	h.Expect(h.db.Find(&messages).Error).To(Succeed())
 	h.Expect(messages).To(HaveLen(1))
 	path := "/v1/messages/" + messages[0].ID
@@ -170,7 +177,7 @@ func testInbound(t *testing.T, gw *gateway) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"outcome":"delivered","success":true}`))}, nil
 	})
 	h.deliver(t.Context())
-	var job Delivery
+	var job store.Delivery
 	h.Expect(h.db.Take(&job).Error).To(Succeed())
 	h.Expect(job.Attempts).To(Equal(1))
 	h.Expect(h.db.Model(&job).Update("Next", time.Now().Add(-time.Second)).Error).To(Succeed())
@@ -179,11 +186,11 @@ func testInbound(t *testing.T, gw *gateway) {
 	h.Expect(events[0]).To(Equal(events[1]))
 	h.Expect(events[0]["type"]).To(Equal("message.received"))
 	h.Expect(events[0]["data"].(object)["message"].(object)["id"]).To(Equal(messages[0].ID))
-	h.Expect(h.db.Take(&Delivery{}).Error).To(HaveOccurred())
+	h.Expect(h.db.Take(&store.Delivery{}).Error).To(HaveOccurred())
 	h.call("POST", incoming, strings.Replace(raw, "Hello", "Another", 1), 204)
 	h.call("DELETE", "/v1/inboxes/"+b.ID, "", 204)
 	h.deliver(t.Context())
-	h.Expect(h.db.Take(&Delivery{}).Error).To(HaveOccurred())
+	h.Expect(h.db.Take(&store.Delivery{}).Error).To(HaveOccurred())
 	h.call("GET", path, "", 404)
 }
 
@@ -196,7 +203,7 @@ func TestSend(t *testing.T) {
 	for _, body := range []string{"{}", `{"to":"x","text":"x"}`, `{"text":"hello","to":["invalid"]}`, `{"text":"x","to":["a","b"]}`} {
 		h.call("POST", path, body, 422)
 	}
-	mock.EXPECT().Send(gomock.Any(), Payload{From: box.Address, To: []string{"one@example.net"}, Subject: "Hi", Text: "Hi", HTML: "<p>Hi</p>"}).Return("<sent@cf>", "queued", nil)
+	mock.EXPECT().Send(gomock.Any(), mail.Payload{From: box.Address, To: []string{"one@example.net"}, Subject: "Hi", Text: "Hi", HTML: "<p>Hi</p>"}).Return("<sent@cf>", "queued", nil)
 	body := `{"subject":"Hi","to":["one@example.net"],"text":"Hi","html":"<p>Hi</p>"}`
 	var sent original
 	res := h.call("POST", path, body, 200)
@@ -209,158 +216,75 @@ func TestSend(t *testing.T) {
 	mock.EXPECT().Send(gomock.Any(), gomock.Any()).Return("", "", errors.New("timeout"))
 	h.call("POST", out+"/reply", `{"text":"retry"}`, 502)
 	h.call("POST", incoming, raw, 204)
-	var msg Message
+	var msg store.Message
 	h.Expect(h.db.Where(clause.Neq{Column: "fingerprint", Value: ""}).Take(&msg).Error).To(Succeed())
-	mock.EXPECT().Send(gomock.Any(), Payload{From: box.Address, To: []string{"answer@example.net"}, Subject: "Re: Hello", Text: "thanks", Headers: map[string]string{"In-Reply-To": "<parent@example.net>", "References": "<root@example.net> <parent@example.net>"}}).Return("<reply@cf>", "delivered", nil)
+	mock.EXPECT().Send(gomock.Any(), mail.Payload{From: box.Address, To: []string{"answer@example.net"}, Subject: "Re: Hello", Text: "thanks", Headers: map[string]string{"In-Reply-To": "<parent@example.net>", "References": "<root@example.net> <parent@example.net>"}}).Return("<reply@cf>", "delivered", nil)
 	h.call("POST", "/v1/messages/"+msg.ID+"/reply", `{"text":"thanks","to":["wrong@example.net"]}`, 200)
 	h.call("POST", "/v1/messages/missing/reply", body, 404)
 	h.call("DELETE", "/v1/inboxes/"+box.ID, "", 204)
 	h.call("POST", path, body, 404)
 }
 
-func TestTransport(t *testing.T) {
-	g := NewWithT(t)
-	for _, tc := range []struct{ response, status string }{
-		{`{"success":true,"result":{"message_id":"<m>","delivered":["to"]}}`, "delivered"},
-		{`{"success":true,"result":{"message_id":"<m>","queued":["to"]}}`, "queued"},
-		{`{"success":true,"result":{"message_id":"<m>","suppressed_recipients":["to"]}}`, "failed"},
-		{`{"success":false}`, ""},
-	} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer fake" || r.Method != "POST" {
-				w.WriteHeader(403)
-				return
-			}
-			io.WriteString(w, tc.response)
-		}))
-		c := cloudflare{srv.Client(), srv.URL, "fake"}
-		_, status, err := c.Send(context.Background(), Payload{To: []string{"to"}})
-		srv.Close()
-		g.Expect(status).To(Equal(tc.status))
-		g.Expect(err != nil).To(Equal(status == "failed" || status == ""))
-		_, _, err = c.Send(t.Context(), Payload{})
-		g.Expect(err).To(HaveOccurred())
-	}
-}
-
 func TestServer(t *testing.T) {
 	g := NewWithT(t)
-	_, err := settings(func(string) string { return "" })
+	_, err := config.Load(func(string) string { return "" })
 	g.Expect(err).To(HaveOccurred())
-	c := fixture(t).config
-	c.database, err = databaseDriver("sqlite://:memory:")
+	c := fixture(t).Config
+	c.Database, err = config.DatabaseDriver("sqlite://:memory:")
 	g.Expect(err).NotTo(HaveOccurred())
-	c.listen = "127.0.0.1:0"
+	c.Listen = "127.0.0.1:0"
 	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
 	defer cancel()
-	g.Expect(run(ctx, c)).To(Succeed())
-	c.listen = "invalid"
-	g.Expect(run(t.Context(), c)).To(HaveOccurred())
-	c.database, err = databaseDriver("sqlite://" + t.TempDir())
+	g.Expect(Run(ctx, c)).To(Succeed())
+	c.Listen = "invalid"
+	g.Expect(Run(t.Context(), c)).To(HaveOccurred())
+	c.Database, err = config.DatabaseDriver("sqlite://" + t.TempDir())
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(run(t.Context(), c)).To(HaveOccurred())
+	g.Expect(Run(t.Context(), c)).To(HaveOccurred())
 }
 
 func TestRecovery(t *testing.T) {
 	h := harness{fixture(t), NewWithT(t)}
 	h.box()
 	h.call("POST", incoming, "From: a@example.net\r\nSubject: Hi\r\n\r\nhello", 204)
-	reopened, err := open(h.config)
+	reopened, err := open(h.Config)
 	h.Expect(err).NotTo(HaveOccurred())
 	pool, _ := reopened.db.DB()
 	defer pool.Close()
-	var job Delivery
+	var job store.Delivery
 	h.Expect(reopened.db.Take(&job).Error).To(Succeed())
-	var m Message
+	var m store.Message
 	h.Expect(reopened.db.Take(&m).Error).To(Succeed())
 	h.Expect(string(m.Detail)).To(ContainSubstring(`"text":"hello"`))
-	var p Payload
+	var p mail.Payload
 	reply(&p, m)
 	h.Expect(p.To).To(Equal([]string{"a@example.net"}))
 	h.Expect(p.Headers).To(BeNil())
 	h.Expect(reopened.db.Model(&job).Update("Attempts", 19).Error).To(Succeed())
-	reopened.callback = "http://127.0.0.1:0"
+	reopened.Callback = "http://127.0.0.1:0"
 	reopened.deliver(t.Context())
 	h.Expect(reopened.db.Take(&job).Error).To(Succeed())
 	h.Expect(job.Attempts).To(Equal(20))
 	m.Detail, _ = json.Marshal(object{"subject": strings.Repeat("x", 520<<10)})
-	h.Expect(len(eventBody(job, Inbox{}, m))).To(BeNumerically("<", 512<<10))
-	h.Expect(h.db.Migrator().DropTable(&Inbox{})).To(Succeed())
+	h.Expect(len(eventBody(job, store.Inbox{}, m))).To(BeNumerically("<", 512<<10))
+	h.Expect(h.db.Migrator().DropTable(&store.Inbox{})).To(Succeed())
 	h.call("POST", "/v1/inboxes", createBody, 500)
 	h.call("POST", incoming, raw, 500)
 }
 
-func TestGatewayURLs(t *testing.T) {
-	g := NewWithT(t)
-	env := map[string]string{
-		"MAIL_DOMAIN": "example.org", "API_KEY": "api", "WORKER_KEY": "worker",
-		"WEBHOOK_SECRET": "secret", "CF_ACCOUNT_ID": "abc", "CF_API_TOKEN": "fake",
-		"LOBEHUB_URL":  "https://app.example.org/base/",
-		"DATABASE_URL": "postgresql://db:5432/mail",
-	}
-	load := func() (config, error) { return settings(func(k string) string { return env[k] }) }
-	c, err := load()
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(c.callback).To(Equal("https://app.example.org/base/api/agent/accounts/webhooks/agent-mail"))
-	g.Expect(c.database.Name()).To(Equal("postgres"))
-	env["LOBEHUB_URL"] = "http://lobehub:3210"
-	g.Expect(c.suffix).To(BeEmpty())
-	env["MAIL_SUFFIX"] = ""
-	c, err = load()
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(c.suffix).To(BeEmpty())
-	env["MAIL_SUFFIX"] = "-Team"
-	c, err = load()
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(c.suffix).To(Equal("-team"))
-	env["MAIL_SUFFIX"] = "@bad"
-	_, err = load()
-	g.Expect(err).To(HaveOccurred())
-	env["MAIL_SUFFIX"] = strings.Repeat("a", 49)
-	c, err = load()
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(c.callback).To(Equal("http://lobehub:3210/api/agent/accounts/webhooks/agent-mail"))
-	for _, bad := range []string{"ftp://example.org", "http://user@example.org", "http://example.org/#bad"} {
-		env["LOBEHUB_URL"] = bad
-		_, err = load()
-		g.Expect(err).To(HaveOccurred())
-	}
-	env["LOBEHUB_URL"] = "https://app.example.org"
-	env["MAIL_SUFFIX"] = strings.Repeat("a", 64)
-	_, err = load()
-	g.Expect(err).To(HaveOccurred())
-	delete(env, "MAIL_SUFFIX")
-	env["DATABASE_URL"] = "sqlite://"
-	_, err = load()
-	g.Expect(err).To(HaveOccurred())
-	env["DATABASE_URL"] = "https://db/mail"
-	_, err = load()
-	g.Expect(err).To(HaveOccurred())
-	delete(env, "DATABASE_URL")
-	c, err = load()
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(c.database.Name()).To(Equal("sqlite"))
-	env["LOBEHUB_URL"] = "https://example.org/?bad"
-	_, err = load()
-	g.Expect(err).To(HaveOccurred())
-	delete(env, "LOBEHUB_URL")
-	_, err = load()
-	g.Expect(err).To(HaveOccurred())
-}
-
 func TestSuffixChangeKeepsIssuedMailbox(t *testing.T) {
 	h := harness{fixture(t), NewWithT(t)}
-	h.suffix = "-agent"
+	h.Suffix = "-agent"
 	first := h.box()
 	h.Expect(first.Address).To(Equal("ada-agent@example.org"))
 	oldRoute := strings.Replace(incoming, "to=Ada%40", "to=Ada-agent%40", 1)
 	h.call("POST", oldRoute, raw, 204)
-	var saved Message
+	var saved store.Message
 	h.Expect(h.db.Take(&saved).Error).To(Succeed())
 
 	// Reopen the same database with the new default, as on a restart.
-	c := h.config
-	c.suffix = ""
+	c := h.Config
+	c.Suffix = ""
 	reopened, err := open(c)
 	h.Expect(err).NotTo(HaveOccurred())
 	pool, _ := reopened.db.DB()
@@ -375,11 +299,11 @@ func TestSuffixChangeKeepsIssuedMailbox(t *testing.T) {
 	h.call("POST", "/v1/inboxes", strings.Replace(createBody, "agent-ada", "second", 1), 200)
 	h.call("POST", incoming, raw, 204)
 	h.Expect(h.box().ID).To(Equal(first.ID))
-	var messages []Message
+	var messages []store.Message
 	h.Expect(h.db.Find(&messages).Error).To(Succeed())
 	h.Expect(messages).To(HaveLen(2))
 	h.call("DELETE", "/v1/inboxes/"+first.ID, "", 204)
-	h.suffix = "-agent"
+	h.Suffix = "-agent"
 	h.call("POST", "/v1/inboxes", strings.ReplaceAll(createBody, "u1", "other"), 409)
 }
 
@@ -387,12 +311,12 @@ func TestSuffixChangeBeforeValidation(t *testing.T) {
 	h := harness{fixture(t), NewWithT(t)}
 	body := strings.ReplaceAll(createBody, "Ada", strings.Repeat("x", 64))
 	initial := h.call("POST", "/v1/inboxes", body, 200)
-	h.suffix = "_team"
+	h.Suffix = "_team"
 	h.Expect(h.call("POST", "/v1/inboxes", body, 200)).To(MatchJSON(initial))
 	h.call("POST", "/v1/inboxes", strings.Replace(body, "agent-ada", "second", 1), 422)
-	h.suffix = "-agent"
+	h.Suffix = "-agent"
 	dotted := strings.ReplaceAll(strings.Replace(createBody, "agent-ada", "dot-client", 1), "Ada", "Ada.")
 	old := h.call("POST", "/v1/inboxes", dotted, 200)
-	h.suffix = ""
+	h.Suffix = ""
 	h.Expect(h.call("POST", "/v1/inboxes", dotted, 200)).To(MatchJSON(old))
 }

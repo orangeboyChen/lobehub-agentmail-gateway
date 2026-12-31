@@ -4,6 +4,11 @@ Give agents in your self-hosted [LobeHub](https://github.com/lobehub/lobehub) in
 
 The gateway implements LobeHub's native Agent Mail provider API. Agents can receive, read, send and reply to email directly from LobeHub, without a separate mail plugin or MCP server. A single Cloudflare Email Worker handles incoming messages for all agent mailboxes. The gateway stores mail and attachments in SQLite or PostgreSQL and delivers signed inbound events to LobeHub.
 
+```mermaid
+flowchart LR
+    CF[Cloudflare] <--> Gateway[Agent Mail Gateway] <--> LobeHub[LobeHub]
+```
+
 ## Quick start
 
 ### 1. Configure Cloudflare
@@ -68,6 +73,10 @@ Use the gateway origin without `/v1`. Leave `AGENT_MAIL_WEBHOOK_URL` unset to us
 
 If QStash is configured in LobeHub, optionally enable `AGENT_RUNTIME_MODE=queue` to batch ordinary incoming mail into digests (60-minute windows by default). Configured wake senders and replies to existing agent mail threads can still wake the agent immediately. Leave this setting unset to use the local runtime, where mail eligible to wake an agent is processed without waiting for a digest.
 
-Restart LobeHub, open an agent's **Mail** settings, and create a new mailbox with the desired address prefix. Send a message to the returned email address to test it. Existing mailboxes from a different provider are not automatically migrated.
+Restart LobeHub, open an agent's **Mail** settings, and create a new mailbox with the desired address prefix. Send a message to the returned email address to test it. Existing mailboxes from a different provider are not automatically migrated. Released addresses can be reopened by their original owner within 30 days, after which they are permanently retired.
 
 For advanced configuration, see [`.env.example`](.env.example) and the [API reference](docs/api.md).
+
+## License
+
+[MIT](LICENSE).

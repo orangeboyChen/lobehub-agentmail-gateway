@@ -55,10 +55,25 @@ A successful request returns 200 with an unwrapped object:
 
 ### DELETE /v1/inboxes/{idOrAddress}
 
-Returns 204 on release and 404 when already gone. Prefer the opaque ID to protect
-a newly reopened address from a late delete. The original owner retains the
-reservation indefinitely. Reopening allocates a new inbox ID. Old messages stay
-isolated. No routing rule is changed.
+Returns 204 on release and 404 when already gone. The original owner can reopen
+an address with the same prefix (and issued domain/suffix) before 30 days (720
+hours) have elapsed since its latest release. A different owner cannot take the
+address, even after this window. At exactly 30 days, the address is permanently
+retired for everyone. An expired or otherwise reserved address returns 409
+`identifier_taken`. Active addresses never expire. Reopening within the window
+allocates a new inbox ID; old messages and old inbox IDs remain inaccessible,
+and a re-release starts a new 30-day window.
+
+Use the opaque inbox ID for release. For backward compatibility an address may
+release its first issuance, but after reopening the address is ambiguous and
+returns 409 `ambiguous_inbox` to prevent a delayed address-based delete from
+releasing the new mailbox. A retry with an old opaque ID returns 404 without
+altering the new mailbox or the release time. No routing rule is changed.
+
+On upgrade from a version that did not record release times, already released
+rows with an unknown release timestamp receive a one-time 30-day revival window
+starting at their first successful migration. Active mailboxes, owner bindings,
+and stored messages are unchanged. Restarting does not extend the window.
 
 ## Messages
 

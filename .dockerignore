@@ -1,5 +1,11 @@
 *
 !go.mod
 !go.sum
-!*.go
-*_test.go
+!LICENSE
+!cmd/
+!cmd/**/
+!cmd/**/*.go
+!internal/
+!internal/**/
+!internal/**/*.go
+**/*_test.go
