@@ -60,9 +60,13 @@ On a self-hosted LobeHub version with native Agent Mail support, set:
 AGENT_MAIL_API_BASE_URL=https://mail-gateway.example.org
 AGENT_MAIL_API_KEY=<gateway API_KEY>
 AGENT_MAIL_WEBHOOK_SECRET=<gateway WEBHOOK_SECRET>
+# Optional: enable the QStash-backed agent runtime.
+# AGENT_RUNTIME_MODE=queue
 ```
 
 Use the gateway origin without `/v1`. Leave `AGENT_MAIL_WEBHOOK_URL` unset to use shared webhook signing; the gateway sends events to `LOBEHUB_URL/api/agent/accounts/webhooks/agent-mail`.
+
+If QStash is configured in LobeHub, optionally enable `AGENT_RUNTIME_MODE=queue` to batch ordinary incoming mail into digests (60-minute windows by default). Configured wake senders and replies to existing agent mail threads can still wake the agent immediately. Leave this setting unset to use the local runtime, where mail eligible to wake an agent is processed without waiting for a digest.
 
 Restart LobeHub, open an agent's **Mail** settings, and create a new mailbox with the desired address prefix. Send a message to the returned email address to test it. Existing mailboxes from a different provider are not automatically migrated.
 
