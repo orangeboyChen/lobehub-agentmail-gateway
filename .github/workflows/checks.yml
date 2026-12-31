@@ -25,7 +25,7 @@ jobs:
           go mod tidy -diff
           go vet ./...
           node --test worker/index.test.mjs
-          python3 -B -m unittest discover -s scripts
+          python3 -B -m unittest discover -s .github/scripts
       - name: Run golint
         run: go run golang.org/x/lint/golint@v0.0.0-20241112194109-818c5a804067 -set_exit_status ./...
       - name: Verify GoMock test doubles

@@ -4,6 +4,18 @@ Give agents in your self-hosted [LobeHub](https://github.com/lobehub/lobehub) in
 
 The gateway implements LobeHub's native Agent Mail provider API. Agents can receive, read, send and reply to email directly from LobeHub, without a separate mail plugin or MCP server. A single Cloudflare Email Worker handles incoming messages for all agent mailboxes. The gateway stores mail and attachments in SQLite or PostgreSQL and delivers signed inbound events to LobeHub.
 
+```mermaid
+flowchart LR
+    sender[External sender] --> routing[Cloudflare Email Routing]
+    routing --> worker[Email Worker]
+    worker --> gateway[Agent Mail Gateway]
+    gateway -->|Signed inbound event| lobe[LobeHub]
+    lobe -->|Read / manage / send| gateway
+    gateway --> sending[Cloudflare Email Sending]
+    sending --> recipient[Recipient]
+    gateway --- db[(SQLite / PostgreSQL)]
+```
+
 ## Quick start
 
 ### 1. Configure Cloudflare
@@ -71,3 +83,13 @@ If QStash is configured in LobeHub, optionally enable `AGENT_RUNTIME_MODE=queue`
 Restart LobeHub, open an agent's **Mail** settings, and create a new mailbox with the desired address prefix. Send a message to the returned email address to test it. Existing mailboxes from a different provider are not automatically migrated.
 
 For advanced configuration, see [`.env.example`](.env.example) and the [API reference](docs/api.md).
+
+## Development
+
+Build the executable with `go build -o gateway ./cmd/gateway`, or run it with `go run ./cmd/gateway` after exporting the settings in `.env`. The Go entry point lives in `cmd/gateway`; `internal/config` handles environment settings, `internal/store` owns the GORM models and connection, `internal/mail` handles MIME parsing and Cloudflare sending, and `internal/gateway` implements HTTP routes and webhook delivery. The Cloudflare Worker is in `worker/`; release-only scripts are in `.github/scripts/`.
+
+Run `go test -race -coverpkg=./... ./...` for the Go tests and `node --test worker/index.test.mjs` for Worker tests. Set `TEST_POSTGRES_URL` to a disposable PostgreSQL database to exercise that backend. Run `go generate ./...` with GoMock v0.6.0 to regenerate test doubles.
+
+## License
+
+[MIT](LICENSE).

@@ -32,7 +32,7 @@ jobs:
         run: |
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_SHA" = "$(git rev-parse origin/main)"
-          python3 scripts/version.py >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/version.py >> "$GITHUB_OUTPUT"
   checks:
     needs: validate
     permissions:
@@ -68,8 +68,8 @@ jobs:
         run: |
           mkdir dist
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o gateway .
-            tar czf "dist/gateway-$VERSION-linux-$arch.tar.gz" gateway README.md docs/api.md worker/index.mjs
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o gateway ./cmd/gateway
+            tar czf "dist/gateway-$VERSION-linux-$arch.tar.gz" gateway README.md LICENSE docs/api.md worker/index.mjs
           done
           cd dist
           sha256sum *.tar.gz > SHA256SUMS

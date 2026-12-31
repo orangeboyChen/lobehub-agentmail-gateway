@@ -1,4 +1,4 @@
-package main
+package gateway
 
 import (
 	"context"
@@ -11,6 +11,9 @@ import (
 
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
+
+	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/mail"
+	"github.com/orangeboyChen/lobehub-agentmail-gateway/internal/store"
 )
 
 func TestPartialMail(t *testing.T) {
@@ -23,7 +26,7 @@ func TestPartialMail(t *testing.T) {
 			h := harness{fixture(t), NewWithT(t)}
 			h.box()
 			h.call("POST", incoming, tc.source, 204)
-			var m Message
+			var m store.Message
 			h.Expect(h.db.Take(&m).Error).To(Succeed())
 			path := "/v1/messages/" + m.ID
 			var fields object
@@ -38,7 +41,7 @@ func TestPartialMail(t *testing.T) {
 			} else {
 				h.Expect(source).To(HavePrefix("X-Auto-Response-Suppress: All\r\n"))
 			}
-			h.Expect(h.db.Take(&Delivery{}).Error).To(Succeed())
+			h.Expect(h.db.Take(&store.Delivery{}).Error).To(Succeed())
 		})
 	}
 }
@@ -54,7 +57,7 @@ func TestDrainAcknowledgements(t *testing.T) {
 	}
 	h.drain(t.Context())
 	h.drain(t.Context())
-	var jobs []Delivery
+	var jobs []store.Delivery
 	h.Expect(h.db.Order("next").Find(&jobs).Error).To(Succeed())
 	h.Expect(jobs).To(HaveLen(4))
 	h.Expect(jobs[0].Ignored).To(BeTrue())
@@ -83,7 +86,7 @@ func TestRecipientNormalization(t *testing.T) {
 			h.call("POST", path, string(body), 422)
 			continue
 		}
-		mock.EXPECT().Send(gomock.Any(), Payload{From: box.Address, To: []string{tc.want}, Text: "hello"}).Return("<m@cf>", "queued", nil)
+		mock.EXPECT().Send(gomock.Any(), mail.Payload{From: box.Address, To: []string{tc.want}, Text: "hello"}).Return("<m@cf>", "queued", nil)
 		result := h.call("POST", path, string(body), 200)
 		var msg original
 		h.Expect(json.Unmarshal([]byte(result), &msg)).To(Succeed())
@@ -94,7 +97,7 @@ func TestRecipientNormalization(t *testing.T) {
 func TestLocalPartBoundaries(t *testing.T) {
 	h := harness{fixture(t), NewWithT(t)}
 	for _, suffix := range []string{"", "-agent", "_bot"} {
-		h.suffix = suffix
+		h.Suffix = suffix
 		limit := 64 - len(suffix)
 		for _, name := range []string{".ada", "a..b", strings.Repeat("x", limit+1), "ada.", strings.Repeat("x", limit)} {
 			body, _ := json.Marshal(object{"username": name, "clientId": id("cli_"), "ownerId": "user"})
@@ -123,7 +126,7 @@ func TestCanceledDispatcher(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	h.drain(ctx)
-	var pending Delivery
+	var pending store.Delivery
 	h.Expect(h.db.Take(&pending).Error).To(Succeed())
 	h.Expect(pending.Attempts).To(BeZero())
 }
