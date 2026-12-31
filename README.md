@@ -6,14 +6,7 @@ The gateway implements LobeHub's native Agent Mail provider API. Agents can rece
 
 ```mermaid
 flowchart LR
-    sender[External sender] --> routing[Cloudflare Email Routing]
-    routing --> worker[Email Worker]
-    worker --> gateway[Agent Mail Gateway]
-    gateway -->|Signed inbound event| lobe[LobeHub]
-    lobe -->|Read / manage / send| gateway
-    gateway --> sending[Cloudflare Email Sending]
-    sending --> recipient[Recipient]
-    gateway --- db[(SQLite / PostgreSQL)]
+    CF[Cloudflare] <--> Gateway[Agent Mail Gateway] <--> LobeHub[LobeHub]
 ```
 
 ## Quick start
